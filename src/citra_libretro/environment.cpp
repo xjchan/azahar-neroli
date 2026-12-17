@@ -11,6 +11,9 @@
 #include "core_settings.h"
 #include "emu_window/libretro_window.h"
 #include "environment.h"
+#ifdef ENABLE_VULKAN
+#include "vk_gl_bridge.h"
+#endif
 
 #ifdef HAVE_LIBRETRO_VFS
 #include "streams/file_stream.h"
@@ -132,6 +135,12 @@ bool SetHWRenderer(retro_hw_render_callback* cb) {
 }
 
 bool GetHWRenderInterface(void** interface) {
+#ifdef ENABLE_VULKAN
+    if (VkBridge::Active()) {
+        *interface = const_cast<retro_hw_render_interface_vulkan*>(VkBridge::Interface());
+        return true;
+    }
+#endif
     return environ_cb(RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE, interface) && !!*interface;
 }
 
@@ -154,6 +163,11 @@ bool SetGeometry(retro_system_av_info* cb) {
 
 bool SetInputDescriptors(const retro_input_descriptor desc[]) {
     return environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*)desc);
+}
+
+bool IsFastForwarding() {
+    bool active = false;
+    return environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &active) && active;
 }
 
 bool HasUpdatedConfig() {
@@ -262,6 +276,14 @@ uintptr_t GetFramebuffer() {
     return framebuffer_cb ? framebuffer_cb() : 0;
 }
 
+bool CanDupe() {
+    static const bool can = [] {
+        bool asked = false;
+        return environ_cb && environ_cb(RETRO_ENVIRONMENT_GET_CAN_DUPE, &asked) && asked;
+    }();
+    return can;
+}
+
 }; // namespace LibRetro
 
 void retro_get_system_info(struct retro_system_info* info) {
@@ -269,7 +291,7 @@ void retro_get_system_info(struct retro_system_info* info) {
     info->library_name = "Azahar";
     info->library_version = Common::g_build_fullname;
     info->need_fullpath = true;
-    info->valid_extensions = "3ds|3dsx|z3dsx|elf|axf|cci|zcci|cxi|zcxi|app|bcci|bcxi";
+    info->valid_extensions = "3ds|3dsx|z3dsx|elf|axf|cci|zcci|cxi|zcxi|cia|app|bcci|bcxi";
 }
 
 void LibRetro::SubmitAudio(const int16_t* data, size_t frames) {
@@ -311,8 +333,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
     auto geom = ComputeLayoutGeometry();
     info->geometry.base_width = geom.width;
     info->geometry.base_height = geom.height;
-    // Max must cover the largest possible layout (SideScreen at 10x = 7200).
-    info->geometry.max_width = (Core::kScreenBottomWidth + Core::kScreenTopWidth) * 10;
-    info->geometry.max_height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * 10;
+    // Max must cover the largest possible layout (SideScreen at 2x = 1440; 10x would not fit in 1 GB of RAM).
+    info->geometry.max_width = (Core::kScreenBottomWidth + Core::kScreenTopWidth) * 2;
+    info->geometry.max_height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * 2;
     info->geometry.aspect_ratio = (float)geom.width / (float)geom.height;
 }

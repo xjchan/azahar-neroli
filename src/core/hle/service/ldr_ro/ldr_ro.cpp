@@ -12,6 +12,8 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/service/ldr_ro/cro_helper.h"
 #include "core/hle/service/ldr_ro/ldr_ro.h"
+#include "common/frame_trace.h"
+#include "common/scope_exit.h"
 
 SERVICE_CONSTRUCT_IMPL(Service::LDR::RO)
 SERIALIZE_EXPORT_IMPL(Service::LDR::RO)
@@ -60,6 +62,7 @@ static bool VerifyBufferState(Kernel::Process& process, VAddr buffer_ptr, u32 si
 }
 
 void RO::Initialize(Kernel::HLERequestContext& ctx) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr crs_buffer_ptr = rp.Pop<u32>();
     u32 crs_size = rp.Pop<u32>();
@@ -143,6 +146,7 @@ void RO::Initialize(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::LoadCRR(Kernel::HLERequestContext& ctx) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr crr_buffer_ptr = rp.Pop<u32>();
     u32 crr_size = rp.Pop<u32>();
@@ -167,6 +171,7 @@ void RO::UnloadCRR(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr cro_buffer_ptr = rp.Pop<u32>();
     VAddr cro_address = rp.Pop<u32>();
@@ -263,6 +268,14 @@ void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
 
     CROHelper cro(cro_address, *process, system);
 
+    bool invalidate_module = false;
+    CROHelper::BeginDeferInvalidation(cro_address, cro_size);
+    SCOPE_EXIT({
+        if (cro.EndDeferInvalidation() || invalidate_module) {
+            system.InvalidateCacheRange(cro_address, cro_size);
+        }
+    });
+
     result = cro.VerifyHash(cro_size, crr_address);
     if (result.IsError()) {
         LOG_ERROR(Service_LDR, "Error verifying CRO in CRR {:08X}", result.raw);
@@ -325,7 +338,7 @@ void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
         }
     }
 
-    system.InvalidateCacheRange(cro_address, cro_size);
+    invalidate_module = true;
 
     LOG_INFO(Service_LDR, "CRO \"{}\" loaded at 0x{:08X}, fixed_end=0x{:08X}", cro.ModuleName(),
              cro_address, cro_address + fix_size);
@@ -334,6 +347,7 @@ void RO::LoadCRO(Kernel::HLERequestContext& ctx, bool link_on_load_bug_fix) {
 }
 
 void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     u32 zero = rp.Pop<u32>();
@@ -370,6 +384,14 @@ void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
 
     u32 fixed_size = cro.GetFixedSize();
 
+    bool invalidate_module = false;
+    CROHelper::BeginDeferInvalidation(cro_address, fixed_size);
+    SCOPE_EXIT({
+        if (cro.EndDeferInvalidation() || invalidate_module) {
+            system.InvalidateCacheRange(cro_address, fixed_size);
+        }
+    });
+
     cro.Unregister(slot->loaded_crs);
 
     Result result = cro.Unlink(slot->loaded_crs);
@@ -398,12 +420,13 @@ void RO::UnloadCRO(Kernel::HLERequestContext& ctx) {
         LOG_ERROR(Service_LDR, "Error unmapping CRO {:08X}", result.raw);
     }
 
-    system.InvalidateCacheRange(cro_address, fixed_size);
+    invalidate_module = true;
 
     rb.Push(result);
 }
 
 void RO::LinkCRO(Kernel::HLERequestContext& ctx) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     auto process = rp.PopObject<Kernel::Process>();
@@ -444,6 +467,7 @@ void RO::LinkCRO(Kernel::HLERequestContext& ctx) {
 }
 
 void RO::UnlinkCRO(Kernel::HLERequestContext& ctx) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::Cro};
     IPC::RequestParser rp(ctx);
     VAddr cro_address = rp.Pop<u32>();
     auto process = rp.PopObject<Kernel::Process>();

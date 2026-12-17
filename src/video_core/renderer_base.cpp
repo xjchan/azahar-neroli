@@ -92,6 +92,19 @@ Common::ResolutionScale RendererBase::GetResolutionScaleFactor() {
     return Reduced(asked, std::min(reduction, MostReduction(asked)));
 }
 
+Common::ResolutionScale RendererBase::GetBottomResolutionScaleFactor() {
+    const Common::ResolutionScale top = GetResolutionScaleFactor();
+    // The screen a target is for is told by the display buffers the game copies it into; the
+    // Vulkan rasterizer tells the cache those buffers (RasterizerCache::SetScreenBuffers).
+    if (Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::Vulkan) {
+        return top;
+    }
+    // 0 means the top screen's scale, which dynamic resolution may lower for both screens; a
+    // scale of its own stays as it is set.
+    const float own = Settings::values.bottom_resolution_factor.GetValue();
+    return own >= 1.f ? Common::ResolutionScale::Closest(own) : top;
+}
+
 void RendererBase::GovernResolution() {
     const bool governs = Settings::values.dynamic_resolution.GetValue();
     // Also followed for the model of the console's GPU time, see ModelledGpuCostsFrames
@@ -372,7 +385,8 @@ void RendererBase::EndFrameParts(bool emulation, bool gpu) {
         const Core::Movie::PlayMode movie = system.Movie().GetPlayMode();
         system.CoreTiming().GovernProcessorClock(
             system.frame_limiter.LastIntervalEmulated(), system.frame_limiter.LastIntervalWork(),
-            system.frame_limiter.LastIntervalCpu(), Settings::GetFrameLimit() / 100.0,
+            system.frame_limiter.LastIntervalCpu(),
+            system.frame_limiter.ExternallyPaced() ? 1.0 : Settings::GetFrameLimit() / 100.0,
             movie == Core::Movie::PlayMode::Recording || movie == Core::Movie::PlayMode::Playing);
     }
     if (gpu) {

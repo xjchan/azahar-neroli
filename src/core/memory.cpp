@@ -6,10 +6,15 @@
 #include <array>
 #include <atomic>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <vector>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/binary_object.hpp>
 #include "audio_core/dsp_interface.h"
@@ -18,6 +23,7 @@
 #include "common/atomic_ops.h"
 #include "common/common_types.h"
 #include "common/hash.h"
+#include "common/frame_trace.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/memory_view.h"
@@ -36,6 +42,7 @@
 #include "core/hle/kernel/process.h"
 #include "core/hle/service/plgldr/plgldr.h"
 #include "core/memory.h"
+#include "video_core/gl_render_thread.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_base.h"
 
@@ -82,7 +89,7 @@ constexpr std::size_t HOST_VIEW_SMALL_GUARD = 16 * 1024 * 1024;
 /// Adreno 650 device: 8.5% to 11% fewer cycles of the emulation thread). The way it is done
 /// where it has run, Android on arm64; elsewhere not until it has been tried there.
 bool WantsHostMmu() {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if defined(__linux__) && defined(__aarch64__)
     return (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyMemoryAccess) == 0;
 #else
     return false;
@@ -119,6 +126,49 @@ std::unique_ptr<Common::SharedBacking> MakeHostBacking() {
     return backing;
 }
 
+/// Whether memory that is handed to a process, or taken back from one, is given back to the
+/// host rather than written with zeroes. AZAHAR_FCRAM_FILL=1 turns this off.
+bool FcramPagesGoBack() {
+    static const bool go_back = [] {
+        const char* const fill = std::getenv("AZAHAR_FCRAM_FILL");
+        return fill == nullptr || fill[0] != '1';
+    }();
+    return go_back;
+}
+
+/// Whether a write beside what queued commands write goes ahead without waiting for them,
+/// see WriteIsBesideGpuWritten. AZAHAR_GL_WRITE_WAIT=1 turns this off.
+bool WriteBesideGpuWrittenAllowed() {
+    static const bool allowed = [] {
+        const char* const wait = std::getenv("AZAHAR_GL_WRITE_WAIT");
+        return wait == nullptr || wait[0] != '1';
+    }();
+    return allowed;
+}
+
+/// Whether the read-beside-GPU-writes shortcut may also be used while the Vulkan
+/// GPU decoder owns the renderer.  The cell tracking is maintained by both
+/// renderers, but only the GL path had this enabled; keep it opt-in while the
+/// decoder path is measured.  AZAHAR_VK_READ_BESIDE=1 turns it on.
+bool VkReadBesideGpuWrittenAllowed() {
+    static const bool allowed = [] {
+        const char* const value = std::getenv("AZAHAR_VK_READ_BESIDE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return allowed;
+}
+
+/// After a read has waited for the decoder, forget that the page was written by the
+/// GPU, so later hand-overs do not shut it again unless something writes it anew.
+/// Default on; NEROLI_READ_CLEAR_WRITTEN=0 restores the old behaviour.
+bool ReadClearsWrittenAllowed() {
+    static const bool allowed = [] {
+        const char* const value = std::getenv("NEROLI_READ_CLEAR_WRITTEN");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    return allowed;
+}
+
 /// One of the emulated system's memories: a part of the shared backing if there is one, or
 /// memory of its own
 class RamBlock {
@@ -143,10 +193,36 @@ private:
 
 } // Anonymous namespace
 
+/// Gives the whole pages of a stretch that holds nothing but zero bytes back to the host:
+/// they read as zeroes all the same, and take up memory only once they are written. A page
+/// table is 50 MiB of entries for 4 GiB of addresses, of which a game uses a tenth.
+static void ReleaseZeroPages(void* start, std::size_t size) {
+#if defined(__linux__) || defined(__ANDROID__)
+    const std::uintptr_t page = static_cast<std::uintptr_t>(sysconf(_SC_PAGESIZE));
+    const std::uintptr_t first = (reinterpret_cast<std::uintptr_t>(start) + page - 1) & ~(page - 1);
+    const std::uintptr_t last = (reinterpret_cast<std::uintptr_t>(start) + size) & ~(page - 1);
+    if (first >= last || !FcramPagesGoBack()) {
+        return;
+    }
+    const u64* const words = reinterpret_cast<const u64*>(first);
+    const std::size_t count = (last - first) / sizeof(u64);
+    u64 any = 0;
+    for (std::size_t i = 0; i < count; i++) {
+        any |= words[i];
+    }
+    if (any == 0) {
+        madvise(reinterpret_cast<void*>(first), last - first, MADV_DONTNEED);
+    }
+#endif
+}
+
 PageTable::PageTable() {
     // Nothing is mapped until something is
     pointers.raw.fill(nullptr);
     attributes.fill(PageType::Unmapped);
+    ReleaseZeroPages(pointers.raw.data(), sizeof(pointers.raw));
+    ReleaseZeroPages(static_cast<void*>(pointers.refs.data()), sizeof(pointers.refs));
+    ReleaseZeroPages(attributes.data(), sizeof(attributes));
 }
 
 PageTable::~PageTable() = default;
@@ -408,6 +484,92 @@ public:
     /// that it read. Set by the decoder, looked at by the emulation thread.
     std::vector<u8> reference_kind;
     std::vector<u64> reference_cells;
+    /// The 64-byte cells of a page the emulated GPU was ever said to write (by the decoder,
+    /// or by a command at hand-over). Only ever added to. For reads of what merely shares a
+    /// page with that, see ReadIsBesideGpuWritten.
+    std::vector<u64> written_cells;
+    void NoteWrittenCells(PAddr addr, u32 size) {
+        const u64 last = u64{addr} + size - 1;
+        for (u64 at = addr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
+            const auto page = CellPage(static_cast<PAddr>(at));
+            if (!page) {
+                continue;
+            }
+            const u32 first = at < addr ? addr & CITRA_PAGE_MASK : 0;
+            const u32 end = at + CITRA_PAGE_SIZE - 1 > last
+                                ? static_cast<u32>(last) & CITRA_PAGE_MASK
+                                : CITRA_PAGE_MASK;
+            const u64 mask = CellMask(first, end);
+            if ((written_cells[*page] & mask) != mask) {
+                written_cells[*page] |= mask;
+                written_note_changes++;
+            }
+        }
+    }
+    /// Decoder thread: counts what NoteGpuWritten newly notes (cells, pages), for
+    /// AZAHAR_GL_INVALIDATE_MEMO_CHECK
+    u64 written_note_changes{};
+    /// Whether a read on pages that queued commands write touches nothing they write and
+    /// nothing a surface covers: the game's own data that shares a page with a framebuffer
+    /// (Pokemon Ultra Moon reads a word 272 bytes in front of its top screen buffer every
+    /// frame, and waited for all of the frame's decoding each time). Only asked where OpenGL
+    /// has a thread of its own.
+    bool ReadIsBesideGpuWritten(VAddr vaddr, PAddr paddr, u32 size) {
+        if (surface_cells.empty() || size == 0) {
+            return false;
+        }
+        u32 done = 0;
+        while (done < size) {
+            const auto page = CellPage(paddr + done);
+            if (!page || watch_marker.IsCached(vaddr + done)) {
+                return false;
+            }
+            const u32 in_page = (paddr + done) & CITRA_PAGE_MASK;
+            const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
+            const u64 mask = CellMask(in_page, in_page + take - 1);
+            if (((surface_cells[*page] | written_cells[*page]) & mask) != 0) {
+                return false;
+            }
+            done += take;
+        }
+        return true;
+    }
+    /// Whether a write on pages that queued commands write touches nothing they write, nothing
+    /// a surface covers and nothing the decoder reads where it is: the game's own data that
+    /// shares a page with a framebuffer (Pokemon Ultra Moon writes beside one of them every
+    /// other VBlank, and waited some 7 ms for the frame's decoding each time in its heavier
+    /// scenes). 0 if it does touch any of that, or nothing is known of where it goes; 1 if not;
+    /// 2 if not, on a page that is armed as well. The decoder puts into memory only what it
+    /// has noted as written (NoteGpuWritten, a cell of written_cells for good) and reads
+    /// from an armed page only what it has noted as read (reference_cells), so bytes in
+    /// other cells are nothing it sees. Only asked where OpenGL has a thread of its own.
+    u32 WriteIsBesideGpuWritten(VAddr vaddr, PAddr paddr, u32 size) {
+        if (surface_cells.empty() || size == 0) {
+            return 0;
+        }
+        u32 found = 1;
+        u32 done = 0;
+        while (done < size) {
+            const auto page = CellPage(paddr + done);
+            if (!page || watch_marker.IsCached(vaddr + done)) {
+                return 0;
+            }
+            const u32 in_page = (paddr + done) & CITRA_PAGE_MASK;
+            const u32 take = std::min(size - done, CITRA_PAGE_SIZE - in_page);
+            const u64 mask = CellMask(in_page, in_page + take - 1);
+            if (((surface_cells[*page] | written_cells[*page]) & mask) != 0) {
+                return 0;
+            }
+            if (armed_marker.IsCached(vaddr + done)) {
+                if ((reference_cells[*page] & mask) != 0) {
+                    return 0;
+                }
+                found = 2;
+            }
+            done += take;
+        }
+        return found;
+    }
     /// Emulation thread: bit 0 for a page known to be read by the decoder for a list and bit
     /// 4 for a transfer, bit 1 while it is armed; bit 2 for one known to be written by it and
     /// bit 3 while it is shut
@@ -422,6 +584,8 @@ public:
     /// decoder, anew every WRITTEN_NOTED_EVERY VBlanks, when note_written_anew is set.
     std::vector<u64> gpu_wrote;
     std::atomic<bool> note_written_anew{false};
+    /// See MemorySystem::GpuNoteGeneration
+    std::atomic<u64> note_generation{0};
     u64 next_note_written{};
     static constexpr u64 WRITTEN_NOTED_EVERY = 120;
     /// Memory is used again for something else: a page the game writes, and that the emulated GPU
@@ -553,7 +717,27 @@ public:
     /// is written again soon after takes twice as many looks the next time, up to MOST_LOOKS
     /// (a quarter of a minute); one that stood armed for CALM_AFTER VBlanks starts anew. What
     /// a game writes every now and then is so waited for a few times, then copied.
-    static constexpr u64 LOOK_EVERY = 16;
+    /// (AZAHAR_GPU_LOOK_EVERY: after a change of scene in Pokemon Ultra Moon the pages its
+    /// loading wrote were copied for every list of every frame until their second look, 60 ms
+    /// of copying in a frame that came down to nothing over the next second. Looked at more
+    /// often they are armed again sooner.)
+    static inline const u64 LOOK_EVERY = [] {
+        const char* const value = std::getenv("AZAHAR_GPU_LOOK_EVERY");
+        const u64 asked = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+        return asked != 0 ? asked : u64{16};
+    }();
+    /// The same for a page that has not been armed again and written again lately (one look
+    /// is all it needs): AZAHAR_GPU_FIRST_LOOK VBlanks between its looks, LOOK_EVERY if not
+    /// set. Most pages are written once, by the game's loading, and with 16 VBlanks to their
+    /// second look every one of them was copied for every list of the eight frames after a
+    /// change of scene: frames of 60 to 80 ms that came down to nothing over a second. A
+    /// page that is written again after it was armed takes its looks LOOK_EVERY apart as
+    /// before, so one the game writes every now and then is waited for once more at the most.
+    static inline const u64 FIRST_LOOK_EVERY = [] {
+        const char* const value = std::getenv("AZAHAR_GPU_FIRST_LOOK");
+        const u64 asked = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+        return asked != 0 ? std::min(asked, LOOK_EVERY) : LOOK_EVERY;
+    }();
     static constexpr u32 MOST_LOOKS = 64;
     static constexpr u64 CALM_AFTER = 900;
     /// For each page the looks it took the last time, and the VBlank it was armed again at
@@ -573,7 +757,12 @@ public:
     /// contents never stand still, which was the only way off the list. (Kid Icarus:
     /// Uprising, ten seconds after a state was loaded: 192 of 387 pages, half of 7.7 MB
     /// copied every VBlank.)
-    static constexpr u64 FORGET_AFTER = 900;
+    /// (AZAHAR_GPU_FORGET_AFTER, for measuring what the copies nobody reads cost)
+    static inline const u64 FORGET_AFTER = [] {
+        const char* const value = std::getenv("AZAHAR_GPU_FORGET_AFTER");
+        const u64 asked = value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+        return asked != 0 ? asked : u64{900};
+    }();
     /// Emulation thread to decoder, under reference_mutex: pages forgotten, whose noting the
     /// decoder takes back (it notes a page once)
     std::vector<u32> forgotten_pages;
@@ -592,14 +781,16 @@ public:
         entry.page = static_cast<u32>(page);
         entry.read_turn = snapshot_last_read[page].load(std::memory_order_relaxed);
         entry.read_vblank = late_vblank;
-        // (Pages become volatile by the hundred, and are not all looked at at once)
-        entry.next_look = late_vblank + (page & 7);
         if (armed_again_at[page] != 0) {
             written_again_count++;
             const bool calm = late_vblank - armed_again_at[page] > CALM_AFTER;
             entry.looks_needed = calm ? 1 : std::min<u32>(looks_taken[page] * 2u, MOST_LOOKS);
             armed_again_at[page] = 0;
         }
+        // (Pages become volatile by the hundred, and are not all looked at at once)
+        entry.next_look =
+            late_vblank + (entry.looks_needed <= 1 && FIRST_LOOK_EVERY < LOOK_EVERY ? page & 1
+                                                                                    : page & 7);
         looks_taken[page] = static_cast<u8>(entry.looks_needed);
         volatile_pages.insert(std::lower_bound(volatile_pages.begin(), volatile_pages.end(), entry,
                                                [](const VolatilePage& a, const VolatilePage& b) {
@@ -620,6 +811,9 @@ public:
     void NoteGpuPages(PAddr addr, u32 size, u8 bit, GpuReference kind) {
         if (!track_references.load(std::memory_order_relaxed) || size == 0) {
             return;
+        }
+        if (bit == 2) {
+            NoteWrittenCells(addr, size);
         }
         // A draw notes the same stretches frame after frame
         const u64 stretch = u64{addr} << 32 | size;
@@ -647,6 +841,9 @@ public:
                 continue;
             }
             reference_noted[*page] |= bit;
+            if (bit == 2) {
+                written_note_changes++;
+            }
             std::scoped_lock lock{reference_mutex};
             (bit == 1   ? new_references
              : bit == 2 ? new_written
@@ -1155,6 +1352,34 @@ public:
                 }
                 return;
             }
+            const bool beside_render_thread =
+                VideoCore::GlRenderThread::Active() ||
+                (VkReadBesideGpuWrittenAllowed() && system.GPU().UsesDecoder());
+            if (kind == VideoCore::GPU::WaitReason::ReadGpuWritten && mode == FlushMode::Flush &&
+                beside_render_thread &&
+                ReadIsBesideGpuWritten(overlap_start, physical_start, overlap_size)) {
+                // On a page queued commands write, but not what they write of it, nor what
+                // a surface covers: memory as it is
+                system.GPU().NoteAccess(VideoCore::GPU::WaitReason::MemoryAccess);
+                return;
+            }
+            if (kind == VideoCore::GPU::WaitReason::WriteGpuWritten &&
+                mode == FlushMode::Invalidate && system.GPU().HasPendingWork() &&
+                VideoCore::GlRenderThread::Active() && WriteBesideGpuWrittenAllowed()) {
+                // (With nothing pending the usual way costs nothing, and opens the page)
+                const u32 beside =
+                    WriteIsBesideGpuWritten(overlap_start, physical_start, overlap_size);
+                if (beside != 0) {
+                    // On a page queued commands write, but not what they write of it, nor
+                    // what a surface covers or the decoder reads: the write goes to memory
+                    // now, and the page stays shut for what is written of it
+                    system.GPU().NoteAccess(VideoCore::GPU::WaitReason::WriteBesideGpuWritten);
+                    if (beside == 2) {
+                        system.Memory().WantVolatile(physical_start, overlap_size);
+                    }
+                    return;
+                }
+            }
             if (kind == VideoCore::GPU::WaitReason::WriteGpuWritten &&
                 system.GPU().HasPendingWork()) {
                 NoteWriteToGpuWritten(physical_start, overlap_size);
@@ -1252,6 +1477,7 @@ MemorySystem::Impl::Impl(Core::System& system_)
     reference_noted.resize(surface_cells.size());
     reference_kind.resize(surface_cells.size());
     reference_cells.resize(surface_cells.size());
+    written_cells.resize(surface_cells.size());
     reference_state.resize(surface_cells.size());
     gpu_wrote.resize(surface_cells.size());
     looks_taken.resize(surface_cells.size());
@@ -1289,6 +1515,10 @@ void MemorySystem::SetCurrentPageTable(const std::shared_ptr<PageTable>& page_ta
 
 std::shared_ptr<PageTable> MemorySystem::GetCurrentPageTable() const {
     return impl->current_page_table;
+}
+
+bool MemorySystem::IsCurrentPageTable(const std::shared_ptr<PageTable>& page_table) const {
+    return impl->current_page_table == page_table;
 }
 
 bool MemorySystem::UsesHostMmu() const {
@@ -1804,20 +2034,32 @@ const u8* MemorySystem::GetPointer(const VAddr vaddr) const {
 }
 
 std::string MemorySystem::ReadCString(VAddr vaddr, std::size_t max_length) {
-    std::string string;
-    string.reserve(max_length);
-    for (std::size_t i = 0; i < max_length; ++i) {
-        char c = Read8(vaddr);
-        if (c == '\0') {
-            break;
+    std::string result;
+    while (max_length != 0) {
+        const auto offset = vaddr & CITRA_PAGE_MASK;
+        const u8* page = impl->current_page_table->pointers[vaddr >> CITRA_PAGE_BITS];
+        if (page) {
+            // Only ordinary directly readable RAM. Stop at the guest page boundary.
+            const char* start = reinterpret_cast<const char*>(page + offset);
+            const auto count = std::min<std::size_t>(max_length, CITRA_PAGE_SIZE - offset);
+            const char* end = static_cast<const char*>(std::memchr(start, 0, count));
+            result.append(start, end ? static_cast<std::size_t>(end - start) : count);
+            if (end) {
+                break;
+            }
+            vaddr += static_cast<VAddr>(count);
+            max_length -= count;
+        } else {
+            // Keep the normal access semantics for watchpoints, cached pages and MMIO.
+            const char c = static_cast<char>(Read8(vaddr++));
+            if (!c) {
+                break;
+            }
+            result.push_back(c);
+            --max_length;
         }
-
-        string.push_back(c);
-        ++vaddr;
     }
-
-    string.shrink_to_fit();
-    return string;
+    return result;
 }
 
 MemorySystem::PhysMemRegionInfo MemorySystem::GetPhysMemRegionInfo(PAddr address) {
@@ -2065,7 +2307,17 @@ void MemorySystem::RasterizerNotePageHoldsNewer(PAddr start) {
 }
 
 void MemorySystem::TrackGpuReferences(bool track) {
-    impl->track_references.store(track);
+    if (impl->track_references.exchange(track) != track) {
+        impl->note_generation.fetch_add(1, std::memory_order_release);
+    }
+}
+
+u64 MemorySystem::GpuNoteGeneration() const {
+    return impl->note_generation.load(std::memory_order_acquire);
+}
+
+u64 MemorySystem::GpuWrittenNoteChanges() const {
+    return impl->written_note_changes;
 }
 
 void MemorySystem::NoteGpuReference(PAddr addr, u32 size, GpuReference kind) {
@@ -2085,6 +2337,7 @@ void MemorySystem::SetGpuReader(bool transfer) {
             noted &= static_cast<u8>(~2);
         }
         impl->noted_stretches.fill({});
+        impl->note_generation.fetch_add(1, std::memory_order_release);
     }
     if (impl->has_forgotten.load(std::memory_order_relaxed)) [[unlikely]] {
         // Pages the emulation thread has forgotten (see FORGET_AFTER): noted anew the next
@@ -2100,6 +2353,7 @@ void MemorySystem::SetGpuReader(bool transfer) {
         }
         // (A stretch found in this table is taken as noted)
         impl->noted_stretches.fill({});
+        impl->note_generation.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -2108,6 +2362,7 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
                                     std::span<const std::pair<PAddr, u32>> written, bool narrow,
                                     std::vector<u32>& snapshot_pages,
                                     std::vector<u8>& snapshot_bytes) {
+    const Common::FrameTrace::Scope frame_trace{Common::FrameTrace::Cat::HandOver};
     if (impl->has_unheld.load(std::memory_order_relaxed)) [[unlikely]] {
         // Pages the decoder read without a copy: what the draws of their list told was not
         // all that was read of them. Copied for every list for a while.
@@ -2154,6 +2409,7 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
         if (size == 0) {
             continue;
         }
+        impl->NoteWrittenCells(addr, size);
         const u64 last = u64{addr} + size - 1;
         for (u64 at = addr & ~CITRA_PAGE_MASK; at <= last; at += CITRA_PAGE_SIZE) {
             const auto page = Impl::CellPage(static_cast<PAddr>(at));
@@ -2190,7 +2446,8 @@ void MemorySystem::ArmGpuReferences(bool for_list, bool for_transfer, u64 queued
         if (impl->late_vblank < entry.next_look) {
             return;
         }
-        entry.next_look = impl->late_vblank + Impl::LOOK_EVERY;
+        entry.next_look = impl->late_vblank + (entry.looks_needed <= 1 ? Impl::FIRST_LOOK_EVERY
+                                                                       : Impl::LOOK_EVERY);
         u8& bits = state[entry.page];
         const u32 read_turn = impl->snapshot_last_read[entry.page].load(std::memory_order_relaxed);
         if (read_turn != entry.read_turn) {
@@ -2361,7 +2618,11 @@ void MemorySystem::Disarm(PAddr addr, u32 size, bool written) {
         if ((bits & 8) != 0) {
             MarkRegionForRasterizer(static_cast<PAddr>(at), CITRA_PAGE_SIZE, false, 3);
             bits &= static_cast<u8>(~8);
-            if (written && impl->late_vblank - impl->gpu_wrote[*page] > Impl::WRITTEN_FOR) {
+            if (!written && ReadClearsWrittenAllowed()) {
+                // The read has waited for all the decoder had; no command still to
+                // decode wrote this page. A later command that does will note it anew.
+                bits &= static_cast<u8>(~4);
+            } else if (written && impl->late_vblank - impl->gpu_wrote[*page] > Impl::WRITTEN_FOR) {
                 // The game's again. (Shut again once the emulated GPU writes it.)
                 bits &= static_cast<u8>(~4);
                 impl->gpu_written_figures.given_back++;
@@ -2927,6 +3188,22 @@ u8* MemorySystem::GetFCRAMPointer(std::size_t offset) {
 const u8* MemorySystem::GetFCRAMPointer(std::size_t offset) const {
     ASSERT(offset <= Memory::FCRAM_N3DS_SIZE);
     return impl->fcram.get() + offset;
+}
+
+void MemorySystem::ZeroFCRAM(std::size_t offset, std::size_t size) {
+    ASSERT(offset <= Memory::FCRAM_N3DS_SIZE && size <= Memory::FCRAM_N3DS_SIZE - offset);
+    if (impl->backing && FcramPagesGoBack()) {
+        impl->backing->Zero(impl->fcram.get() + offset, size);
+    } else {
+        std::memset(impl->fcram.get() + offset, 0, size);
+    }
+}
+
+void MemorySystem::ReleaseFCRAM(std::size_t offset, std::size_t size) {
+    ASSERT(offset <= Memory::FCRAM_N3DS_SIZE && size <= Memory::FCRAM_N3DS_SIZE - offset);
+    if (impl->backing && FcramPagesGoBack()) {
+        impl->backing->Zero(impl->fcram.get() + offset, size, true);
+    }
 }
 
 MemoryRef MemorySystem::GetFCRAMRef(std::size_t offset) const {

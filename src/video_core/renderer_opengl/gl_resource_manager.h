@@ -147,6 +147,10 @@ public:
     /// Deletes the internal OpenGL resource
     void Release();
 
+    /// How many programs have been deleted so far (any thread): what is kept by program handle
+    /// is stale once this changes, for a new program may get the handle of a deleted one
+    static u32 Deletions();
+
     void SetDebugName(std::string_view debug_name) {
         this->debug_name = debug_name;
     }

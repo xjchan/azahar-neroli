@@ -11,7 +11,9 @@
 #include <stdlib.h>
 
 #ifdef ENABLE_OPENGL
+#include "common/frame_trace.h"
 #include "glad/glad.h"
+#include "video_core/gl_render_thread.h"
 #include "video_core/renderer_opengl/gl_vars.h"
 #endif
 #include "libretro.h"
@@ -24,6 +26,7 @@
 #endif
 #ifdef ENABLE_VULKAN
 #include "citra_libretro/libretro_vk.h"
+#include "citra_libretro/vk_gl_bridge.h"
 #endif
 #include "video_core/renderer_software/renderer_software.h"
 #include "video_core/video_core.h"
@@ -34,6 +37,7 @@
 #include "citra_libretro/input/input_factory.h"
 
 #include "common/arch.h"
+#include "common/hitch_tracker.h"
 #if CITRA_ARCH(x86_64)
 #include "common/x64/cpu_detect.h"
 #endif
@@ -43,6 +47,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/image_interface.h"
 #include "core/hle/kernel/kernel.h"
@@ -63,6 +68,7 @@ public:
     std::unique_ptr<EmuWindow_LibRetro> emu_window;
     bool game_loaded = false;
     bool first_run_loop = true;
+    bool governing_video_clock = false;
     struct retro_hw_render_callback hw_render{};
 };
 
@@ -224,6 +230,7 @@ void retro_run() {
         return;
     }
 
+    Common::FrameTrace::BeginFrame();
     // Check to see if we actually have any config updates to process.
     if (LibRetro::HasUpdatedConfig()) {
         LibRetro::ParseCoreOptions();
@@ -273,9 +280,14 @@ void retro_run() {
 #ifdef ENABLE_OPENGL
     if (Settings::values.graphics_api.GetValue() == Settings::GraphicsAPI::OpenGL) {
         // We can't assume that the frontend has been nice and preserved all OpenGL settings. Reset.
-        auto last_state = OpenGL::OpenGLState::GetCurState();
-        ResetGLState();
-        last_state.Apply();
+        if (VideoCore::GlRenderThread::Active()) {
+            // (The state that is kept track of is the OpenGL thread's)
+            ResetGLState();
+        } else {
+            auto last_state = OpenGL::OpenGLState::GetCurState();
+            ResetGLState();
+            last_state.Apply();
+        }
     }
 #endif
 
@@ -285,6 +297,22 @@ void retro_run() {
         Core::System::GetInstance().RegisterCoreLoopThreadId();
     }
 
+    static const bool use_clock_governor = [] {
+        const char* value = std::getenv("AZAHAR_VIDEO_CLOCK_GOVERNOR");
+        return value && std::string_view{value} == "1";
+    }();
+    auto& system = Core::System::GetInstance();
+    const auto emulated = use_clock_governor ? system.CoreTiming().GetGlobalTimeUs()
+                                             : std::chrono::microseconds::zero();
+    const bool external_frame = use_clock_governor && system.frame_limiter.HasVideoStream(emulated) &&
+                                !LibRetro::IsFastForwarding();
+    if (external_frame) {
+        system.frame_limiter.BeginExternalFrame(emulated);
+    } else if (emu_instance->governing_video_clock) {
+        system.CoreTiming().RestoreRequestedProcessorClock();
+        LOG_INFO(Core_Timing, "Video clock governor released the requested clock");
+    }
+    emu_instance->governing_video_clock = external_frame;
     while (!emu_instance->emu_window->HasSubmittedFrame()) {
         auto result = Core::System::GetInstance().RunLoop();
 
@@ -314,6 +342,10 @@ void retro_run() {
             LibRetro::DisplayMessage(msg.c_str());
         }
     }
+    if (external_frame) {
+        system.frame_limiter.EndExternalFrame();
+    }
+    Common::FrameTrace::EndFrame();
 }
 
 static void setup_memory_maps() {
@@ -434,6 +466,35 @@ static void* load_opengl_func(const char* name) {
 }
 #endif
 
+#ifdef ENABLE_OPENGL
+// On an ES 3.1 context glad leaves the ES 3.2 entry points null. Fill them from extensions.
+static void LoadES31Extensions() {
+    const auto load = [](auto& fn, std::initializer_list<const char*> names) {
+        for (const char* name : names) {
+            if (fn) {
+                return;
+            }
+            fn = reinterpret_cast<std::decay_t<decltype(fn)>>(load_opengl_func(name));
+        }
+        if (!fn) {
+            LOG_ERROR(Frontend, "Missing GLES extension entry point {}", *names.begin());
+        }
+    };
+    load(glad_glTexBuffer, {"glTexBufferEXT", "glTexBufferOES"});
+    load(glad_glTexBufferRange, {"glTexBufferRangeEXT", "glTexBufferRangeOES"});
+    load(glad_glCopyImageSubData, {"glCopyImageSubDataEXT", "glCopyImageSubDataOES"});
+    load(glad_glDrawElementsBaseVertex,
+         {"glDrawElementsBaseVertexEXT", "glDrawElementsBaseVertexOES"});
+    load(glad_glDrawRangeElementsBaseVertex,
+         {"glDrawRangeElementsBaseVertexEXT", "glDrawRangeElementsBaseVertexOES"});
+    load(glad_glMinSampleShading, {"glMinSampleShadingOES"});
+    load(glad_glObjectLabel, {"glObjectLabelKHR"});
+    load(glad_glPushDebugGroup, {"glPushDebugGroupKHR"});
+    load(glad_glPopDebugGroup, {"glPopDebugGroupKHR"});
+    load(glad_glDebugMessageCallback, {"glDebugMessageCallbackKHR"});
+}
+#endif
+
 static void context_reset() {
     LOG_DEBUG(Frontend, "context_reset");
 
@@ -459,6 +520,9 @@ static void context_reset() {
                 LOG_CRITICAL(Frontend, "Glad failed to load (frontend-provided symbols)!");
                 return;
             }
+            if (Settings::values.use_gles && !GLAD_GL_ES_VERSION_3_2) {
+                LoadES31Extensions();
+            }
         } else {
             // Else, try to load them on our own
             if (!gladLoadGL()) {
@@ -470,6 +534,17 @@ static void context_reset() {
 #endif
 #ifdef ENABLE_VULKAN
     case Settings::GraphicsAPI::Vulkan:
+        if (LibRetro::VkBridge::Requested()) {
+            // The frontend gave us a GLES context; Vulkan is our own (see vk_gl_bridge.h)
+            if (!gladLoadGLES2Loader((GLADloadproc)load_opengl_func)) {
+                LOG_CRITICAL(Frontend, "VkBridge: glad failed to load");
+                return;
+            }
+            if (!LibRetro::VkBridge::Init()) {
+                LOG_CRITICAL(Frontend, "VkBridge: Vulkan init failed");
+                return;
+            }
+        }
         LibRetro::VulkanResetContext();
         break;
 #endif
@@ -497,6 +572,11 @@ static void context_destroy() {
         // Release the renderer's OpenGL resources
         Core::System::GetInstance().GPU().ReleaseRenderer();
     }
+#ifdef ENABLE_VULKAN
+    if (LibRetro::VkBridge::Active()) {
+        LibRetro::VkBridge::ReleaseGL();
+    }
+#endif
     emu_instance->emu_window->DestroyContext();
 }
 
@@ -570,6 +650,11 @@ bool retro_load_game(const struct retro_game_info* info) {
     emu_instance->emu_window->UpdateLayout();
     emu_instance->first_run_loop = true;
 
+#ifdef ENABLE_VULKAN
+    if (LibRetro::VkBridge::Requested()) {
+        Settings::values.graphics_api = Settings::GraphicsAPI::Vulkan;
+    }
+#endif
     switch (Settings::values.graphics_api.GetValue()) {
     case Settings::GraphicsAPI::OpenGL: {
 #ifdef ENABLE_OPENGL
@@ -578,7 +663,7 @@ bool retro_load_game(const struct retro_game_info* info) {
 #if defined(USING_GLES)
         emu_instance->hw_render.context_type = RETRO_HW_CONTEXT_OPENGLES3;
         emu_instance->hw_render.version_major = 3;
-        emu_instance->hw_render.version_minor = 2;
+        emu_instance->hw_render.version_minor = 1;
 #else
         emu_instance->hw_render.context_type = RETRO_HW_CONTEXT_OPENGL_CORE;
         emu_instance->hw_render.version_major = 4;
@@ -602,6 +687,22 @@ bool retro_load_game(const struct retro_game_info* info) {
         // the following case label would jump past that initialization. MSVC
         // rejects that as error C2360 under /permissive- /WX.
 #ifdef ENABLE_VULKAN
+        if (LibRetro::VkBridge::Requested()) {
+            LOG_INFO(Frontend, "Using Vulkan renderer through the GL bridge");
+            emu_instance->hw_render.context_type = RETRO_HW_CONTEXT_OPENGLES3;
+            emu_instance->hw_render.version_major = 3;
+            emu_instance->hw_render.version_minor = 1;
+            emu_instance->hw_render.context_reset = context_reset;
+            emu_instance->hw_render.context_destroy = context_destroy;
+            emu_instance->hw_render.cache_context = false;
+            emu_instance->hw_render.bottom_left_origin = true;
+            if (!LibRetro::SetHWRenderer(&emu_instance->hw_render)) {
+                LibRetro::DisplayMessage("Failed to set HW renderer");
+                return false;
+            }
+            LibRetro::SetFramebufferCallback(emu_instance->hw_render.get_current_framebuffer);
+            break;
+        }
         LOG_INFO(Frontend, "Using Vulkan hw renderer");
         emu_instance->hw_render.context_type = RETRO_HW_CONTEXT_VULKAN;
         emu_instance->hw_render.version_major = VK_MAKE_VERSION(1, 1, 0);
@@ -738,9 +839,9 @@ bool retro_unserialize(const void* data, size_t size) {
         return false;
     }
 
-    std::vector<u8> buffer(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
     try {
-        return system.LoadStateBuffer(std::move(buffer));
+        return system.LoadStateBuffer(
+            {static_cast<const u8*>(data), static_cast<std::size_t>(size)});
     } catch (const std::exception& e) {
         LOG_ERROR(Frontend, "Error loading state: {}", e.what());
         return false;
@@ -760,3 +861,10 @@ size_t retro_get_memory_size(unsigned id) {
 void retro_cheat_reset() {}
 
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
+
+
+extern "C" const char* neroli_hitch_summary() {
+    static std::string text;
+    text = Common::Hitches::OverlayText();
+    return text.c_str();
+}

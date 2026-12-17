@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -72,6 +73,8 @@ struct GPU::Impl {
         Service::GSP::FrameBufferInfo swap_info{};
         /// Nor a swap: the composing of a VBlank's image, in its place as well
         bool is_present{};
+        /// Nor that: something the emulation thread wants done on this thread, and waits for
+        const std::function<void()>* call{};
         u64 present_vblank{};
         /// When it was put into the queue, on the host's clock
         std::chrono::steady_clock::time_point queued_at{};
@@ -103,6 +106,7 @@ struct GPU::Impl {
     SpareBuffers spare;
     /// More than are ever on their way at once: beyond it a buffer is freed as before
     static constexpr std::size_t MOST_SPARE = 64;
+    static constexpr std::size_t MOST_SPARE_SNAPSHOTS = 20;
     template <typename T>
     static void TakeSpare(std::vector<std::vector<T>>& from, std::vector<T>& buffer) {
         if (!from.empty()) {
@@ -112,8 +116,9 @@ struct GPU::Impl {
     }
     /// `emptied`: handed on with nothing in it, its room kept
     template <typename T>
-    static void GiveSpare(std::vector<std::vector<T>>& to, std::vector<T>& buffer, bool emptied) {
-        if (buffer.capacity() == 0 || to.size() >= MOST_SPARE) {
+    static void GiveSpare(std::vector<std::vector<T>>& to, std::vector<T>& buffer, bool emptied,
+                          std::size_t most = MOST_SPARE) {
+        if (buffer.capacity() == 0 || to.size() >= most) {
             return;
         }
         if (emptied) {
@@ -160,6 +165,9 @@ struct GPU::Impl {
     u64 called_taken_bytes{};
     /// Hand-overs where not all lists jumped to could be taken, and the time the taking took
     u64 called_not_all{};
+    /// Lists not told done early only because where they draw was not known (see
+    /// Pica::PicaCore::TakeCalledLists)
+    u64 early_skipped_targets{};
     u64 called_take_ns{};
     /// The most lists and bytes a hand-over took along lately: room is made for as many at
     /// once, and the buffers of a command do not grow a dozen times

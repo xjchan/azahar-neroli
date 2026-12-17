@@ -66,9 +66,23 @@ public:
     /// Returns true if the provided pixel format cannot be used natively by the runtime.
     bool NeedsConversion(const Surface& surface) const;
 
-    /// Returns true if surfaces may have half the resolution scale along an axis
+    /// Returns true if surfaces may have half the resolution scale along an axis. Off unless
+    /// AZAHAR_GL_HALF_SCALE_TARGETS=1: render targets that the game only ever shows shrunk to
+    /// half size (its own anti-aliasing) are then rendered at that half size.
     bool SupportsHalfScaleTargets() const noexcept {
-        return false;
+        return half_scale_targets;
+    }
+
+    /// Also without upscaling (half of 1x). Every surface here keeps a guest-size image next
+    /// to the one drawn to whenever the two differ in size, so nothing takes 1x to mean
+    /// "drawn at the guest size" once IsUnscaled() is what is asked.
+    bool SupportsHalfScaleTargetsBelowNative() const noexcept {
+        return half_scale_targets;
+    }
+
+    /// Also targets never drawn with a depth buffer (AZAHAR_GL_HALF_SCALE_TARGETS=2)
+    bool HalfScaleTargetsWithoutDepth() const noexcept {
+        return half_scale_without_depth;
     }
 
     /// Maps an internal staging buffer of the provided size of pixel uploads/downloads
@@ -130,6 +144,8 @@ private:
     std::vector<u8> staging_buffer;
     std::array<OGLFramebuffer, 3> draw_fbos;
     std::array<OGLFramebuffer, 3> read_fbos;
+    bool half_scale_targets{};
+    bool half_scale_without_depth{};
 };
 
 class Surface : public VideoCore::SurfaceBase {
@@ -209,7 +225,7 @@ public:
 
     /// Host pixels per guest pixel of the attachments, along each axis
     [[nodiscard]] VideoCore::SurfaceScale Scaling() const noexcept {
-        return {res_scale};
+        return scale;
     }
 
     [[nodiscard]] u32 Samples() const noexcept {
@@ -230,6 +246,8 @@ public:
 
 private:
     Common::ResolutionScale res_scale;
+    /// res_scale with the half scale of the attachments (colour and depth always share it)
+    VideoCore::SurfaceScale scale{};
     u32 sample_count{1};
     std::array<GLuint, 4> attachments{};
     OGLFramebuffer framebuffer;
@@ -259,11 +277,16 @@ public:
     template <typename... T>
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f color,
                         fmt::format_string<T...> format, T... args)
-        : DebugScope{runtime, color, fmt::format(format, std::forward<T>(args)...)} {}
+        : DebugScope{runtime, color,
+                     LabelWanted() ? fmt::format(format, std::forward<T>(args)...) : std::string{}} {}
     explicit DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label);
     ~DebugScope();
 
 private:
+    /// Whether the label is looked at (renderer_debug). With AZAHAR_GL_INVALIDATE_MEMO=1 a
+    /// label nobody looks at is not made; otherwise it is made as before.
+    static bool LabelWanted();
+
     inline static GLuint global_scope_depth = 0;
     const GLuint local_scope_depth{};
 };

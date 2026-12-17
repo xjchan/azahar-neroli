@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <cstdlib>
 #include "common/bit_set.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
@@ -45,6 +46,24 @@ std::array<PicaGSConfigState::SemanticMap, 24> PicaGSConfigState::GetSemanticMap
     return semantic_maps;
 }
 
+/// Whether a vertex shader is made for each set of bool uniform values (see
+/// Pica::ShaderSetup::GetBoolSpecialization). Not with OpenGL: Panfrost of Mesa 25.0 draws
+/// with some of those shaders as if their texture coordinates were lost, though each is the
+/// generic shader with its tests decided and nothing else (Pokemon Ultra Moon: the room behind
+/// Professor Kukui is left out, models come out in one flat colour). The generic shader, which
+/// tests the bools as it runs, is drawn right, and Mesa 26.3 draws both right.
+/// AZAHAR_VS_BOOL_SPECIALIZATION=1 or 0 decides it whatever the renderer.
+static bool SpecializesBoolUniforms() {
+    static const int asked = [] {
+        const char* const value = std::getenv("AZAHAR_VS_BOOL_SPECIALIZATION");
+        return value != nullptr && (value[0] == '0' || value[0] == '1') ? value[0] - '0' : -1;
+    }();
+    if (asked >= 0) {
+        return asked == 1;
+    }
+    return Settings::values.graphics_api.GetValue() != Settings::GraphicsAPI::OpenGL;
+}
+
 void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup) {
     setup.DoProgramCodeFixup();
     program_hash = setup.GetProgramCodeHash();
@@ -53,7 +72,8 @@ void PicaVSConfigState::Init(const Pica::RegsInternal& regs, Pica::ShaderSetup& 
 
     bool_uniform_mask = 0;
     bool_uniform_values = 0;
-    if (!(Common::TraceMarkers::Experiments() & Common::TraceMarkers::GenericVertexShaders)) {
+    if (SpecializesBoolUniforms() &&
+        !(Common::TraceMarkers::Experiments() & Common::TraceMarkers::GenericVertexShaders)) {
         const auto bools =
             setup.GetBoolSpecialization(static_cast<u16>(regs.vs.bool_uniforms.Value()));
         bool_uniform_mask = bools.mask;

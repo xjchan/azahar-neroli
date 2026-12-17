@@ -42,6 +42,11 @@ public:
         return GetField(FileSize);
     }
 
+    /// Collect exact relocation writes until the HLE call returns. With batching enabled,
+    /// EndDeferInvalidation flushes external writes and reports whether this module was touched.
+    static void BeginDeferInvalidation(VAddr begin, u32 size);
+    bool EndDeferInvalidation();
+
     /**
      * Rebases the module according to its address.
      * @param crs_address the virtual address of the static module
@@ -493,6 +498,7 @@ private:
      *        Usually equals to target_address, but will be different for a target in .data segment
      * @returns Result ResultSuccess on success, otherwise error code.
      */
+    void InvalidateRelocated(VAddr target_address);
     Result ApplyRelocation(VAddr target_address, RelocationType relocation_type, u32 addend,
                            u32 symbol_address, u32 target_future_address);
 

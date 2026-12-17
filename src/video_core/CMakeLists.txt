@@ -15,6 +15,8 @@ add_library(video_core STATIC EXCLUDE_FROM_ALL
     frame_pacer.h
     frame_state_dump.cpp
     frame_state_dump.h
+    gl_render_thread.cpp
+    gl_render_thread.h
     gpu.cpp
     gpu.h
     gpu_debugger.h
@@ -142,6 +144,8 @@ if (ENABLE_OPENGL)
         renderer_opengl/frame_dumper_opengl.h
         renderer_opengl/gl_blit_helper.cpp
         renderer_opengl/gl_blit_helper.h
+        renderer_opengl/gl_pass_stats.cpp
+        renderer_opengl/gl_pass_stats.h
         renderer_opengl/gl_driver.cpp
         renderer_opengl/gl_driver.h
         renderer_opengl/gl_rasterizer.cpp

@@ -61,6 +61,13 @@ public:
     /// rasterizer would otherwise keep it until the frame is composed
     virtual void SubmitPendingWork() {}
 
+    /// From the thread that draws, when it has nothing to draw (`may_take_long`: and has had
+    /// little to do lately, so that some ten milliseconds of work hold nothing up), and once
+    /// a VBlank otherwise. True if it did something that took long.
+    virtual bool DoIdleWork([[maybe_unused]] bool may_take_long) {
+        return false;
+    }
+
     /// Attempt to use a faster method to perform a display transfer with is_texture_copy = 0
     virtual bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig&) {
         return false;

@@ -20,6 +20,7 @@ using RegGetter = std::function<std::string(u32)>;
 std::string DecompileProgram(const Pica::ProgramCode& program_code,
                              const Pica::SwizzleData& swizzle_data, u32 main_offset,
                              const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                             bool sanitize_mul, Pica::ShaderSetup::BoolSpecialization known_bools);
+                             bool sanitize_mul, Pica::ShaderSetup::BoolSpecialization known_bools,
+                             bool inline_branches);
 
 } // namespace Pica::Shader::Generator::GLSL

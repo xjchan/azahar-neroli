@@ -2,14 +2,25 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
+#include <string_view>
+#include <cstring>
+#include <dlfcn.h>
+#include <limits>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/math_util.h"
 #include "common/microprofile.h"
+#include "core/core.h"
 #include "core/loader/loader.h"
+#include "video_core/frame_liveness.h"
+#include "video_core/gl_render_thread.h"
+#include "video_core/gpu.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/renderer_opengl/gl_pass_stats.h"
+#include "video_core/renderer_opengl/gl_present_skip.h"
 #include "video_core/renderer_opengl/gl_rasterizer.h"
 #include "video_core/renderer_opengl/pica_to_gl.h"
 #include "video_core/renderer_opengl/renderer_opengl.h"
@@ -34,6 +45,30 @@ constexpr std::size_t VERTEX_BUFFER_SIZE = 16_MiB;
 constexpr std::size_t INDEX_BUFFER_SIZE = 2_MiB;
 constexpr std::size_t UNIFORM_BUFFER_SIZE = 8_MiB;
 constexpr std::size_t TEXTURE_BUFFER_SIZE = 2_MiB;
+
+/// PEEL_GL_INDEX_SINGLE_READ (default 1): the indices of a draw are read from the emulated
+/// memory once, into a copy of the core's own: the lowest and highest vertex are found in that
+/// copy and that copy is what goes to the index buffer. 0: as before (two reads)
+bool IndexSingleRead() {
+    static const bool on = [] {
+        const char* v = std::getenv("PEEL_GL_INDEX_SINGLE_READ");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+/// PEEL_GL_CHECK_INDEX=1 (default off): see RasterizerOpenGL::CheckIndexRead
+bool IndexCheckOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("PEEL_GL_CHECK_INDEX");
+        const bool enabled = v != nullptr && v[0] == '1';
+        if (enabled) {
+            PresentSkip::index_check.on.store(true);
+        }
+        return enabled;
+    }();
+    return on;
+}
 
 GLenum MakePrimitiveMode(Pica::PipelineRegs::TriangleTopology topology) {
     switch (topology) {
@@ -81,6 +116,66 @@ GLenum MakeAttributeType(Pica::PipelineRegs::VertexAttributeFormat format) {
 
 } // Anonymous namespace
 
+namespace {
+
+/// Whether fragment shaders are to leave depth and the scissor to the host where they can
+/// (AZAHAR_GL_HOST_DEPTH=1), and the one piece of state that is set once for it: the depth of
+/// clip space from zero to one, as the console has it. Only with a context of the renderer's
+/// own (the render thread), for the frontend does not expect that state in its context.
+bool UseSeparablePrograms(const Driver& driver) {
+    if (!driver.IsOpenGLES()) {
+        return true;
+    }
+    const char* value = std::getenv("PEEL_GLES_SEPARABLE_SHADERS");
+    if (!value || std::strcmp(value, "1") != 0) {
+        return false;
+    }
+    const bool available = GLAD_GL_ES_VERSION_3_1 && glUseProgramStages &&
+                           glBindProgramPipeline && glGenProgramPipelines &&
+                           VideoCore::GlRenderThread::Active();
+    LOG_INFO(Render_OpenGL, "GLES separable shader programs: {}", available);
+    return available;
+}
+
+bool SetUpHostDepth(const Driver& driver) {
+    const char* asked = std::getenv("AZAHAR_GL_HOST_DEPTH");
+    if (!asked || asked[0] != '1') {
+        return false;
+    }
+    if (!VideoCore::GlRenderThread::Active() || !driver.IsOpenGLES()) {
+        LOG_WARNING(Render_OpenGL, "AZAHAR_GL_HOST_DEPTH needs the render thread and OpenGL ES");
+        return false;
+    }
+    bool has_clip_control = false;
+    GLint count = 0;
+    glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count && !has_clip_control; i++) {
+        has_clip_control =
+            std::strcmp(reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i)),
+                        "GL_EXT_clip_control") == 0;
+    }
+    using GetProc = void* (*)(const char*);
+    using ClipControl = void (*)(GLenum, GLenum);
+    ClipControl clip_control = nullptr;
+    if (has_clip_control) {
+        if (const auto get_proc =
+                reinterpret_cast<GetProc>(dlsym(RTLD_DEFAULT, "eglGetProcAddress"))) {
+            clip_control = reinterpret_cast<ClipControl>(get_proc("glClipControlEXT"));
+        }
+    }
+    if (!clip_control) {
+        LOG_WARNING(Render_OpenGL, "AZAHAR_GL_HOST_DEPTH needs GL_EXT_clip_control");
+        return false;
+    }
+    constexpr GLenum LOWER_LEFT = 0x8CA1;
+    constexpr GLenum ZERO_TO_ONE = 0x935F;
+    clip_control(LOWER_LEFT, ZERO_TO_ONE);
+    LOG_INFO(Render_OpenGL, "Depth range and scissor are the host's, not the shaders'");
+    return true;
+}
+
+} // Anonymous namespace
+
 RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore& pica,
                                    VideoCore::CustomTexManager& custom_tex_manager,
                                    VideoCore::RendererBase& renderer, Driver& driver_)
@@ -90,8 +185,16 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
       vertex_buffer{driver, GL_ARRAY_BUFFER, VERTEX_BUFFER_SIZE},
       uniform_buffer{driver, GL_UNIFORM_BUFFER, UNIFORM_BUFFER_SIZE},
       index_buffer{driver, GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE},
-      texture_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, false)},
-      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true)} {
+      texture_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, false), false,
+                     "texbuf-proctex"},
+      texture_lf_buffer{driver, GL_TEXTURE_BUFFER, TextureBufferSize(driver, true), false,
+                        "texbuf-lighting-fog"} {
+    for (auto& a : default_attrib_cache) {
+        a.fill(std::numeric_limits<float>::quiet_NaN());
+    }
+    default_attrib_cache_on = !std::getenv("AZAHAR_NO_ATTRIB_CACHE");
+    host_depth_and_scissor = SetUpHostDepth(driver);
+    ShaderProgramManager::UseHostDepthAndScissor(host_depth_and_scissor);
 
     // Clipping plane 0 is always enabled for PICA fixed clip plane z <= 0
     state.clip_distance[0] = true;
@@ -165,19 +268,47 @@ RasterizerOpenGL::RasterizerOpenGL(Memory::MemorySystem& memory, Pica::PicaCore&
 
     glEnable(GL_BLEND);
 
-    glEnable(GL_MULTISAMPLE);
-    glEnable(GL_SAMPLE_SHADING);
-    glMinSampleShading(1.0f);
+    if (!driver.IsOpenGLES()) {
+        glEnable(GL_MULTISAMPLE);
+    }
+    if (glMinSampleShading) {
+        glEnable(GL_SAMPLE_SHADING);
+        glMinSampleShading(1.0f);
+    }
 }
 
 RasterizerOpenGL::~RasterizerOpenGL() = default;
 
+// Where OpenGL has a thread of its own (VideoCore::GlRenderThread), what another thread asks
+// of the rasterizer is done there, and waited for
+#define GL_THREAD_HOP(call)                                                                        \
+    if (!VideoCore::GlRenderThread::OnRenderThread()) [[unlikely]] {                               \
+        VideoCore::GlRenderThread::Run([&] { call; });                                             \
+        return;                                                                                    \
+    }
+#define GL_THREAD_HOP_RESULT(call)                                                                 \
+    if (!VideoCore::GlRenderThread::OnRenderThread()) [[unlikely]] {                               \
+        bool result = false;                                                                       \
+        VideoCore::GlRenderThread::Run([&] { result = call; });                                    \
+        return result;                                                                             \
+    }
+
 void RasterizerOpenGL::TickFrame() {
     res_cache.TickFrame();
+    frame_number++;
+    if (target_runs.size() > 32) {
+        std::erase_if(target_runs, [this](const auto& entry) {
+            return frame_number - entry.second.last > 8;
+        });
+    }
+    if (curr_shader_manager) {
+        curr_shader_manager->BeginFrame();
+    }
 }
 
 void RasterizerOpenGL::LoadDefaultDiskResources(
     const std::atomic_bool& stop_loading, const VideoCore::DiskResourceLoadCallback& callback) {
+    GL_THREAD_HOP(LoadDefaultDiskResources(stop_loading, callback));
     // First element in vector is the default one and cannot be removed.
     u64 program_id;
     if (Core::System::GetInstance().GetAppLoader().ReadProgramId(program_id) !=
@@ -187,12 +318,13 @@ void RasterizerOpenGL::LoadDefaultDiskResources(
 
     shader_managers.clear();
     curr_shader_manager = shader_managers.emplace_back(std::make_shared<ShaderProgramManager>(
-        render_window, driver, program_id, !driver.IsOpenGLES()));
+        render_window, driver, program_id, UseSeparablePrograms(driver)));
 
     curr_shader_manager->LoadDiskCache(stop_loading, callback, accurate_mul);
 }
 
 void RasterizerOpenGL::SwitchDiskResources(u64 title_id) {
+    GL_THREAD_HOP(SwitchDiskResources(title_id));
     // NOTE: curr_shader_manager can be null if emulation restarted without calling
     // LoadDefaultDiskResources
 
@@ -212,7 +344,7 @@ void RasterizerOpenGL::SwitchDiskResources(u64 title_id) {
     if (new_pos >= shader_managers.size()) {
         new_pos = shader_managers.size();
         auto& new_manager = shader_managers.emplace_back(std::make_shared<ShaderProgramManager>(
-            render_window, driver, title_id, !driver.IsOpenGLES()));
+            render_window, driver, title_id, UseSeparablePrograms(driver)));
 
         if (switch_disk_resources_callback) {
             switch_disk_resources_callback(VideoCore::LoadCallbackStage::Prepare, 0, 0, "");
@@ -418,7 +550,14 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
         const u32 data_size = loader.byte_count * vertex_num;
 
         res_cache.FlushRegion(data_addr, data_size);
-        std::memcpy(array_ptr, memory.GetPhysicalPointer(data_addr), data_size);
+        // Through GpuRead, as AnalyzeVertexArray reads the indices: for a page the game keeps
+        // writing, from the copy that came with the command (the game may have written the
+        // page again since the hand-over), else the memory itself, as before (no copy then)
+        if (const u8* const src = memory.GpuRead(data_addr, data_size)) [[likely]] {
+            std::memcpy(array_ptr, src, data_size);
+        } else {
+            std::memset(array_ptr, 0, data_size);
+        }
 
         array_ptr += data_size;
         buffer_offset += data_size;
@@ -438,8 +577,14 @@ void RasterizerOpenGL::SetupVertexArray(u8* array_ptr, GLintptr buffer_offset,
             const u32 reg = regs.vs.GetRegisterForAttribute(i);
             if (!enable_attributes[reg]) {
                 const auto& attr = pica.input_default_attributes[i];
-                glVertexAttrib4f(reg, attr.x.ToFloat32(), attr.y.ToFloat32(), attr.z.ToFloat32(),
-                                 attr.w.ToFloat32());
+                const std::array<float, 4> v{attr.x.ToFloat32(), attr.y.ToFloat32(),
+                                             attr.z.ToFloat32(), attr.w.ToFloat32()};
+                auto& cached = default_attrib_cache[reg];
+                if (!default_attrib_cache_on ||
+                    std::memcmp(cached.data(), v.data(), sizeof(v)) != 0) {
+                    glVertexAttrib4f(reg, v[0], v[1], v[2], v[3]);
+                    cached = v;
+                }
             }
         }
     }
@@ -461,7 +606,15 @@ bool RasterizerOpenGL::SetupGeometryShader() {
     // Enable the quaternion fix-up geometry-shader only if we are actually doing per-fragment
     // lighting and care about proper quaternions. Otherwise just use standard vertex+fragment
     // shaders
-    if (regs.lighting.disable) {
+    if (!driver.HasGeometryShader() && !regs.lighting.disable) {
+        // Without geometry shaders the quaternion sign fix-up is skipped. Set
+        // AZAHAR_SW_LIT_VERTICES=1 to take the (correct, slower) CPU vertex path instead.
+        static const bool sw_lit = std::getenv("AZAHAR_SW_LIT_VERTICES") != nullptr;
+        if (sw_lit) {
+            return false;
+        }
+        curr_shader_manager->UseTrivialGeometryShader();
+    } else if (regs.lighting.disable) {
         curr_shader_manager->UseTrivialGeometryShader();
     } else {
         curr_shader_manager->UseFixedGeometryShader(regs);
@@ -491,9 +644,89 @@ bool RasterizerOpenGL::AccelerateDrawBatch(bool is_indexed) {
     return Draw(true, is_indexed);
 }
 
+u8* RasterizerOpenGL::IndexScratch(std::size_t size) {
+    if (index_scratch_size < size) {
+        // (Not cleared: it is written in full before it is read)
+        index_scratch_size = Common::AlignUp(size, 4096);
+        index_scratch.reset(new u8[index_scratch_size]);
+    }
+    return index_scratch.get();
+}
+
+void RasterizerOpenGL::CheckIndexRead(PAddr addr, const u8* used, u32 size, bool wide,
+                                      const VertexArrayInfo& info) {
+    auto& c = PresentSkip::index_check;
+    const u64 draw = ++index_draws_checked;
+    const u8* const again = memory.GpuRead(addr, size);
+    bool changed = false;
+    u32 first_diff = 0;
+    if (again != nullptr && std::memcmp(again, used, size) != 0) {
+        changed = true;
+        while (again[first_diff] == used[first_diff]) {
+            first_diff++;
+        }
+    }
+    // Is every index that goes to the buffer inside the range the draw is given?
+    const u32 count = wide ? size / 2 : size;
+    u32 lo = 0xFFFF;
+    u32 hi = 0;
+    for (u32 i = 0; i < count; i++) {
+        const u32 v = wide ? reinterpret_cast<const u16*>(used)[i] : used[i];
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+    }
+    const bool bad = count != 0 && (lo < info.vs_input_index_min || hi > info.vs_input_index_max);
+    c.checked.fetch_add(1);
+    c.bytes.fetch_add(size);
+    c.total_checked.fetch_add(1);
+    if (changed) {
+        c.changed.fetch_add(1);
+    }
+    if (bad) {
+        c.range_bad.fetch_add(1);
+    }
+    const u64 total_changed = changed ? c.total_changed.fetch_add(1) + 1 : c.total_changed.load();
+    const u64 total_bad = bad ? c.total_range_bad.fetch_add(1) + 1 : c.total_range_bad.load();
+    if ((changed || bad) && (total_changed + total_bad <= 40 || draw % 1000 == 0)) {
+        const auto idx = [&](const u8* p, u32 i) -> u32 {
+            return i < count ? (wide ? reinterpret_cast<const u16*>(p)[i] : p[i]) : 0;
+        };
+        const u32 last = count != 0 ? count - 1 : 0;
+        LOG_WARNING(Render_OpenGL,
+                    "index check: draw #{} count {} type {} range used [{},{}] uploaded [{},{}] "
+                    "{}{} first {},{},{},{} last {},{},{},{}{}",
+                    draw, count, wide ? "u16" : "u8", info.vs_input_index_min,
+                    info.vs_input_index_max, lo, hi, changed ? "RE-READ DIFFERS at index " : "",
+                    changed ? std::to_string(wide ? first_diff / 2 : first_diff) : std::string{},
+                    idx(used, 0), idx(used, 1), idx(used, 2), idx(used, 3), idx(used, last - 3),
+                    idx(used, last - 2), idx(used, last - 1), idx(used, last),
+                    bad ? " OUTSIDE RANGE" : "");
+    }
+}
+
 bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
     const GLenum primitive_mode = MakePrimitiveMode(regs.pipeline.triangle_topology);
-    const auto vertex_array_info = AnalyzeVertexArray(is_indexed);
+    const bool index_u16 = regs.pipeline.index_array.format != 0;
+    const std::size_t index_bytes = is_indexed ? regs.pipeline.num_vertices * (index_u16 ? 2 : 1) : 0;
+    const PAddr index_addr = regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
+                             regs.pipeline.index_array.offset;
+    // One read of the indices: they are copied out of the emulated memory here, and both the
+    // search for the lowest and highest vertex and the upload use the copy. (Before, the memory
+    // was read twice, with the vertex data and the shader wait in between: where the game
+    // wrote the page in that time, the range and the uploaded indices did not belong together.)
+    const u8* scratch = nullptr;
+    if (is_indexed && index_bytes != 0 && index_bytes <= INDEX_BUFFER_SIZE && IndexSingleRead()) {
+        FlushRegion(index_addr, static_cast<u32>(index_bytes));
+        const u8* const src = memory.GpuRead(index_addr, static_cast<u32>(index_bytes));
+        if (src == nullptr) {
+            // As AnalyzeVertexArray does: nothing is drawn
+            return true;
+        }
+        u8* const copy = IndexScratch(index_bytes);
+        std::memcpy(copy, src, index_bytes);
+        scratch = copy;
+    }
+    const auto vertex_array_info = AnalyzeVertexArray(is_indexed, 1, scratch);
 
     if (vertex_array_info.Invalid()) {
         // Do not draw anything if the vertex array is invalid.
@@ -517,11 +750,14 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
                      vertex_array_info.vs_input_index_max);
     vertex_buffer.Unmap(vertex_array_info.vs_input_size);
 
-    curr_shader_manager->ApplyTo(state, accurate_mul);
+    if (!curr_shader_manager->ApplyTo(state, accurate_mul, draw_may_skip)) {
+        // Its program is still being compiled: this draw is left out
+        return true;
+    }
     state.Apply();
+    curr_shader_manager->UploadDirectFSUniforms(fs_data, state);
 
     if (is_indexed) {
-        bool index_u16 = regs.pipeline.index_array.format != 0;
         std::size_t index_buffer_size = regs.pipeline.num_vertices * (index_u16 ? 2 : 1);
 
         if (index_buffer_size > INDEX_BUFFER_SIZE) {
@@ -529,9 +765,22 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
             return false;
         }
 
-        const u8* index_data =
-            memory.GetPhysicalPointer(regs.pipeline.vertex_attributes.GetPhysicalBaseAddress() +
-                                      regs.pipeline.index_array.offset);
+        // The indices AnalyzeVertexArray found the lowest and highest vertex in (the same
+        // GpuRead): the range the draw is given (glDrawRangeElementsBaseVertex) holds for what
+        // is uploaded, also where the game wrote the page again after the hand-over
+        const u8* index_data = scratch;
+        if (index_data == nullptr) {
+            index_data = memory.GpuRead(index_addr, static_cast<u32>(index_buffer_size));
+            if (index_data == nullptr) [[unlikely]] {
+                return true;
+            }
+            if (IndexCheckOn()) {
+                // (What is checked is what is uploaded: a copy of it, uploaded from there)
+                u8* const copy = IndexScratch(index_buffer_size);
+                std::memcpy(copy, index_data, index_buffer_size);
+                index_data = copy;
+            }
+        }
         std::tie(buffer_ptr, buffer_offset, std::ignore) = index_buffer.Map(index_buffer_size, 4);
         std::memcpy(buffer_ptr, index_data, index_buffer_size);
         index_buffer.Unmap(index_buffer_size);
@@ -542,6 +791,10 @@ bool RasterizerOpenGL::AccelerateDrawBatchInternal(bool is_indexed) {
                                       index_u16 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE,
                                       reinterpret_cast<const void*>(buffer_offset),
                                       -static_cast<GLint>(vertex_array_info.vs_input_index_min));
+        if (IndexCheckOn()) [[unlikely]] {
+            CheckIndexRead(index_addr, index_data, static_cast<u32>(index_buffer_size), index_u16,
+                           vertex_array_info);
+        }
     } else {
         glDrawArrays(primitive_mode, 0, regs.pipeline.num_vertices);
     }
@@ -590,6 +843,27 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
         return true;
     }
 
+    // (AZAHAR_GL_ASYNC_SHADERS=3: a draw is left out for want of its program only if it goes to
+    // a target the game draws to frame after frame - a screen, one of its two or three buffers. What is drawn to a target once -
+    // a texture the game makes and keeps - is waited for, or it would stay as it came out.)
+    draw_may_skip = false;
+    if (curr_shader_manager->SkipsDrawsWhenBusy() && framebuffer->color_id) {
+        const u32 address = regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
+        TargetRun& run = target_runs.try_emplace(address, TargetRun{frame_number, frame_number})
+                             .first->second;
+        // (A screen is one of two or three buffers the game takes turns with: a gap of up to
+        // three frames goes on with the run)
+        if (frame_number - run.last > 3) {
+            run.first = frame_number; // (A new run)
+        }
+        run.last = frame_number;
+        draw_may_skip = run.first != frame_number;
+        if (target_runs.size() > 4096) {
+            // (Never in a game that has a few targets; keeps a pathological one bounded)
+            target_runs.clear();
+        }
+    }
+
     // Bind the framebuffer surfaces
     if (shadow_rendering) {
         state.image_shadow_buffer = framebuffer->Attachment(SurfaceType::Color);
@@ -618,6 +892,30 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
 
     // Update scissor uniforms
     const auto [scissor_x1, scissor_y2, scissor_x2, scissor_y1] = fb_helper.Scissor();
+    if (host_depth_and_scissor) {
+        if (regs.rasterizer.scissor_test.mode == Pica::RasterizerRegs::ScissorMode::Include) {
+            // The same pixels the shader would keep: those from x1, y1 up to x2, y2
+            const s32 left = std::max(static_cast<s32>(draw_rect.left), scissor_x1);
+            const s32 right =
+                std::max(left, std::min(static_cast<s32>(draw_rect.right), scissor_x2));
+            const s32 bottom = std::max(static_cast<s32>(draw_rect.bottom), scissor_y1);
+            const s32 top = std::max(bottom, std::min(static_cast<s32>(draw_rect.top), scissor_y2));
+            state.scissor.x = left;
+            state.scissor.y = bottom;
+            state.scissor.width = right - left;
+            state.scissor.height = top - bottom;
+        }
+        // With Z-buffering the depth the console would give a fragment is what the host
+        // rasterizes, put through a depth range: the shader need not write depth then
+        const auto depth_range = Pica::Shader::GetViewportDepthRange(regs.rasterizer);
+        const float depth_near = depth_range ? depth_range->min_depth : 0.f;
+        const float depth_far = depth_range ? depth_range->max_depth : 1.f;
+        if (depth_near != host_depth_near || depth_far != host_depth_far) {
+            glDepthRangef(depth_near, depth_far);
+            host_depth_near = depth_near;
+            host_depth_far = depth_far;
+        }
+    }
     if (fs_data.scissor_x1 != scissor_x1 || fs_data.scissor_x2 != scissor_x2 ||
         fs_data.scissor_y1 != scissor_y1 || fs_data.scissor_y2 != scissor_y2) {
 
@@ -631,6 +929,18 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     // Sync and bind the texture surfaces
     SyncTextureUnits(framebuffer);
     state.Apply();
+
+    if (PassStats::mode != 0) [[unlikely]] {
+        const VideoCore::SurfaceId target_id =
+            framebuffer->color_id ? framebuffer->color_id : framebuffer->depth_id;
+        const Surface& target = res_cache.GetSurface(target_id);
+        const u32 guest_pixels = target.width * target.height;
+        PassStats::Begin(guest_pixels >= 400 * 240   ? PassStats::Pass::DrawTop
+                         : guest_pixels >= 320 * 240 ? PassStats::Pass::DrawBottom
+                                                     : PassStats::Pass::DrawOther,
+                         u64{target.GetScaledWidth()} * target.GetScaledHeight(),
+                         framebuffer->Handle(), target.GetScaledWidth(), target.GetScaledHeight());
+    }
 
     // Sync and bind the shader
     curr_shader_manager->UseFragmentShader(regs, user_config);
@@ -651,11 +961,14 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
         state.draw.vertex_buffer = vertex_buffer.GetHandle();
         curr_shader_manager->UseTrivialVertexShader();
         curr_shader_manager->UseTrivialGeometryShader();
-        curr_shader_manager->ApplyTo(state, accurate_mul);
+        // (Without its program, which is still being compiled, the batch is left out)
+        const bool has_program = curr_shader_manager->ApplyTo(state, accurate_mul, draw_may_skip);
         state.Apply();
+        if (has_program) curr_shader_manager->UploadDirectFSUniforms(fs_data, state);
 
         std::size_t max_vertices = 3 * (VERTEX_BUFFER_SIZE / (3 * sizeof(HardwareVertex)));
-        for (std::size_t base_vertex = 0; base_vertex < vertex_batch.size();
+        for (std::size_t base_vertex = has_program ? 0 : vertex_batch.size();
+             base_vertex < vertex_batch.size();
              base_vertex += max_vertices) {
             const std::size_t vertices = std::min(max_vertices, vertex_batch.size() - base_vertex);
             const std::size_t vertex_size = vertices * sizeof(HardwareVertex);
@@ -686,6 +999,26 @@ bool RasterizerOpenGL::Draw(bool accelerate, bool is_indexed) {
     }
 
     vertex_batch.clear();
+
+    if (PassStats::mode == 3) [[unlikely]] {
+        const auto& merger = regs.framebuffer.output_merger;
+        const auto textures = regs.texturing.GetTextures();
+        // Hex digits from the right: textures enabled; lighting, fog, alpha test, blending;
+        // depth test, depth write, stencil test, colour write; scissor mode; W-buffering
+        const u32 traits =
+            (textures[0].enabled ? 1u : 0u) | (textures[1].enabled ? 2u : 0u) |
+            (textures[2].enabled ? 4u : 0u) | (regs.lighting.disable ? 0u : 0x10u) |
+            (regs.texturing.fog_mode != Pica::TexturingRegs::FogMode::None ? 0x20u : 0u) |
+            (merger.alpha_test.enable ? 0x40u : 0u) | (merger.alphablend_enable ? 0x80u : 0u) |
+            (merger.depth_test_enable ? 0x100u : 0u) | (write_depth_fb ? 0x200u : 0u) |
+            (state.stencil.test_enabled ? 0x400u : 0u) | (write_color_fb ? 0x800u : 0u) |
+            (static_cast<u32>(regs.rasterizer.scissor_test.mode.Value()) << 12) |
+            (regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::WBuffering
+                 ? 0x10000u
+                 : 0u);
+        PassStats::DrawDone(curr_shader_manager->CurrentFragmentShader(),
+                            u64{draw_rect.GetWidth()} * draw_rect.GetHeight(), traits);
+    }
 
     if (shadow_rendering) {
         glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT |
@@ -848,35 +1181,83 @@ void RasterizerOpenGL::UnbindSpecial() {
 }
 
 void RasterizerOpenGL::FlushAll() {
+    GL_THREAD_HOP(FlushAll());
     res_cache.FlushAll();
 }
 
+bool RasterizerOpenGL::NothingToDoFromOtherThread(PAddr addr, u32 size, bool invalidate) {
+    // Another thread asks, which has waited for this one to have nothing to do (as it must
+    // before it uses the rasterizer at all): the cache can be looked at from there, and
+    // mostly that is all there is to do. Only what touches the host GPU has to come here.
+    if (VideoCore::GlRenderThread::OnRenderThread() || !thread_fast_path ||
+        Core::System::GetInstance().GPU().HasPendingWork()) {
+        return false;
+    }
+    if (res_cache.HoldsNewer(addr, size)) {
+        return false;
+    }
+    if (invalidate && res_cache.AnySurfaceIn(addr, size)) {
+        return false;
+    }
+    thread_calls_spared.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+
 void RasterizerOpenGL::FlushRegion(PAddr addr, u32 size) {
+    if (!VideoCore::GlRenderThread::OnRenderThread() && thread_fast_path &&
+        !Core::System::GetInstance().GPU().HasPendingWork()) {
+        // The game reads a page a surface has marked. Where the host GPU holds nothing newer
+        // on it the page is free to be read from now on (as the Vulkan rasterizer has it):
+        // without that every read of such a page waits for the thread that decodes.
+        res_cache.NoteCpuRead(addr, size);
+    }
+    if (NothingToDoFromOtherThread(addr, size, false)) {
+        VideoCore::FrameLiveness::NoteGuestRead(addr, size);
+        return;
+    }
+    GL_THREAD_HOP(FlushRegion(addr, size));
     res_cache.FlushRegion(addr, size);
 }
 
 void RasterizerOpenGL::InvalidateRegion(PAddr addr, u32 size) {
+    if (NothingToDoFromOtherThread(addr, size, true)) {
+        return;
+    }
+    GL_THREAD_HOP(InvalidateRegion(addr, size));
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerOpenGL::FlushAndInvalidateRegion(PAddr addr, u32 size) {
+    if (NothingToDoFromOtherThread(addr, size, true)) {
+        VideoCore::FrameLiveness::NoteGuestRead(addr, size);
+        return;
+    }
+    GL_THREAD_HOP(FlushAndInvalidateRegion(addr, size));
     res_cache.FlushRegion(addr, size);
     res_cache.InvalidateRegion(addr, size);
 }
 
 void RasterizerOpenGL::ClearAll(bool flush) {
+    GL_THREAD_HOP(ClearAll(flush));
     res_cache.ClearAll(flush);
 }
 
 bool RasterizerOpenGL::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
-    return res_cache.AccelerateDisplayTransfer(config);
+    GL_THREAD_HOP_RESULT(AccelerateDisplayTransfer(config));
+    static const bool filter_tiled_downscales = [] {
+        const char* value = std::getenv("PEEL_NATIVE_TEXTURE_DOWNSCALE");
+        return !value || std::string_view{value} != "0";
+    }();
+    return res_cache.AccelerateDisplayTransfer(config, filter_tiled_downscales);
 }
 
 bool RasterizerOpenGL::AccelerateTextureCopy(const Pica::DisplayTransferConfig& config) {
+    GL_THREAD_HOP_RESULT(AccelerateTextureCopy(config));
     return res_cache.AccelerateTextureCopy(config);
 }
 
 bool RasterizerOpenGL::AccelerateFill(const Pica::MemoryFillConfig& config) {
+    GL_THREAD_HOP_RESULT(AccelerateFill(config));
     return res_cache.AccelerateFill(config);
 }
 
@@ -920,6 +1301,7 @@ bool RasterizerOpenGL::AccelerateDisplay(const Pica::FramebufferConfig& config,
         (float)src_rect.top / (float)scaled_height, (float)src_rect.right / (float)scaled_width);
 
     screen_info.display_texture = src_surface.Handle();
+    screen_info.display_tick = src_surface.ModificationTick();
 
     return true;
 }
@@ -952,6 +1334,21 @@ void RasterizerOpenGL::SyncAndUploadLUTsLF() {
         const auto& source_lut = pica.lighting.luts[index];
         for (u32 i = 0; i < source_lut.size(); i++) {
             new_data[i] = {source_lut[i].ToFloat(), source_lut[i].DiffToFloat()};
+        }
+        constexpr u32 distance_base = static_cast<u32>(Pica::LightingRegs::LightingSampler::DistanceAttenuation);
+        if (index >= distance_base) {
+            // At coordinate 1 the shader samples bin 255 with interpolation delta 1.
+            const auto& last = source_lut.back();
+            float zero_from = 2.f;
+            if (last.ToFloat() + last.DiffToFloat() == 0.f) {
+                std::size_t first = source_lut.size();
+                while (first && source_lut[first - 1].ToFloat() == 0.f &&
+                       source_lut[first - 1].DiffToFloat() == 0.f) {
+                    --first;
+                }
+                zero_from = static_cast<float>(first) / source_lut.size();
+            }
+            fs_data.light_src[index - distance_base].dist_zero_from = zero_from;
         }
         fs_data.lighting_lut_offset[index / 4][index % 4] =
             static_cast<int>((offset + bytes_used) / sizeof(Common::Vec2f));
@@ -1092,6 +1489,10 @@ void RasterizerOpenGL::UploadUniforms(bool accelerate_draw) {
     }
 
     uniform_buffer.Unmap(used_bytes);
+}
+
+bool RasterizerOpenGL::DoIdleWork(bool may_take_long) {
+    return curr_shader_manager && curr_shader_manager->DoIdleWork(may_take_long);
 }
 
 } // namespace OpenGL

@@ -237,8 +237,9 @@ public:
         parent.GetTimer().AddTicks(ticks);
     }
     std::uint64_t GetTicksRemaining() override {
-        s64 ticks = parent.GetTimer().GetDowncount();
-        return static_cast<u64>(ticks <= 0 ? 0 : ticks);
+        // In the ticks the recompiled code counts and hands to AddTicks, which are not the
+        // timer's where the processor's clock is not the console's own
+        return parent.GetTimer().GetInstructionTicksLeft();
     }
     std::uint64_t GetTicksForCode(bool is_thumb, VAddr pc, std::uint32_t instruction) override {
 #ifdef CITRA_ENABLE_TRACE_MARKERS
@@ -328,7 +329,7 @@ ARM_Dynarmic::~ARM_Dynarmic() = default;
 MICROPROFILE_DEFINE(ARM_Jit, "ARM JIT", "ARM JIT", MP_RGB(255, 64, 64));
 
 void ARM_Dynarmic::Run() {
-    ASSERT(memory.GetCurrentPageTable() == current_page_table);
+    ASSERT(memory.IsCurrentPageTable(current_page_table));
     MICROPROFILE_SCOPE(ARM_Jit);
     CITRA_TRACE_SCOPE_DETAIL("ARM::Run");
     if (break_flag) [[unlikely]] {

@@ -358,6 +358,8 @@ public:
     /// where it is. Empty otherwise.
     [[nodiscard]] std::span<u8> GetHostPool() const;
     std::shared_ptr<PageTable> GetCurrentPageTable() const;
+    /// Whether this is the page table in use, asked without a copy of the shared pointer
+    bool IsCurrentPageTable(const std::shared_ptr<PageTable>& page_table) const;
 
     /**
      * Gets a pointer to the given address.
@@ -788,6 +790,12 @@ public:
     /// Decoder thread: whether what it is on is a transfer or copy, and not a command list.
     /// What is noted as read is armed again only for commands of that kind.
     void SetGpuReader(bool transfer);
+    /// Counts up whenever what NoteGpuWritten finds already noted may have been taken back
+    /// (the written marks cleared, the table of noted stretches emptied, the noting switched
+    /// on or off): a NoteGpuWritten of a stretch noted under the same count does nothing new
+    u64 GpuNoteGeneration() const;
+    /// Decoder thread: how many times NoteGpuWritten noted something new (for a check)
+    u64 GpuWrittenNoteChanges() const;
     /// At a hand-over. `for_list`, `for_transfer`: what is being handed over (a fill reads
     /// nothing). `queued_before` is the number of the last command handed over before this
     /// one and `done` that of the last the decoder has finished. `source_addr`, `source_size`:
@@ -927,6 +935,15 @@ public:
 
     /// Gets a serializable ref to FCRAM with the given offset
     MemoryRef GetFCRAMRef(std::size_t offset) const;
+
+    /// Makes `size` bytes of FCRAM zeroes: for memory that is handed to a process. Where the
+    /// emulated memory is shared memory of the host, whole pages go back to the host instead
+    /// of being written, and come into being again when they are first used.
+    void ZeroFCRAM(std::size_t offset, std::size_t size);
+
+    /// `size` bytes of FCRAM are no longer anybody's: whole pages of them go back to the
+    /// host, where that can be done. What they held is lost or not.
+    void ReleaseFCRAM(std::size_t offset, std::size_t size);
 
     /// Registers page table for rasterizer cache marking
     void RegisterPageTable(std::shared_ptr<PageTable> page_table);

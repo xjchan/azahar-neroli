@@ -2,6 +2,7 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
 #include <cstring>
 #include <boost/container/static_vector.hpp>
 
@@ -38,6 +39,26 @@ using Pica::Shader::FSConfig;
 MICROPROFILE_DEFINE(Vulkan_Bind, "Vulkan", "Pipeline Bind", MP_RGB(192, 32, 32));
 
 namespace Vulkan {
+
+namespace {
+
+/// The normal and urgent worker pools are small on purpose; allow a controlled
+/// increase to test how much of a pipeline wait is serial compilation.  The
+/// defaults are unchanged unless the environment asks for more.
+std::size_t PipelineWorkerCount(const char* name, std::size_t fallback) {
+    const char* const value = std::getenv(name);
+    if (value == nullptr || value[0] == '\0') {
+        return fallback;
+    }
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (end == value || *end != '\0' || parsed == 0 || parsed > 16) {
+        return fallback;
+    }
+    return static_cast<std::size_t>(parsed);
+}
+
+} // Anonymous namespace
 
 u32 AttribBytes(Pica::PipelineRegs::VertexAttributeFormat format, u32 size) {
     switch (format) {
@@ -94,9 +115,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                              RenderManager& renderpass_cache_, DescriptorUpdateQueue& update_queue_)
     : instance{instance_}, scheduler{scheduler_}, renderpass_cache{renderpass_cache_},
       update_queue{update_queue_},
-      num_worker_threads{std::max(std::thread::hardware_concurrency(), 2U) / 2},
+      num_worker_threads{PipelineWorkerCount(
+          "NEROLI_PIPELINE_WORKERS", std::max(std::thread::hardware_concurrency(), 2U) / 2)},
       pipeline_workers{num_worker_threads, "Pipeline workers"},
-      urgent_pipeline_workers{2, "Pipeline urgent"},
+      urgent_pipeline_workers{PipelineWorkerCount("NEROLI_PIPELINE_URGENT_WORKERS", 2),
+                              "Pipeline urgent"},
       shader_workers{num_worker_threads, "Shader workers"},
       pipeline_optimizer{1, "Pipeline optimizer"},
       descriptor_heaps{

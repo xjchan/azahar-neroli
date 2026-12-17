@@ -399,4 +399,21 @@ s64 Timing::Timer::GetDowncount() const {
     return downcount;
 }
 
+u64 Timing::Timer::GetInstructionTicksLeft() const {
+    if (downcount <= 0) {
+        return 0;
+    }
+    if (cpu_clock_scale == 1.0) {
+        return static_cast<u64>(downcount);
+    }
+    // The fewest that AddTicks takes all of the downcount for (the loop: for the rounding)
+    const double left = static_cast<double>(downcount) - tick_remainder;
+    u64 ticks = static_cast<u64>(std::ceil(left / cpu_clock_scale));
+    while (static_cast<double>(ticks) * cpu_clock_scale + tick_remainder <
+           static_cast<double>(downcount)) {
+        ticks++;
+    }
+    return ticks;
+}
+
 } // namespace Core

@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdlib>
+#include <memory>
+#include <unordered_map>
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_opengl/gl_shader_manager.h"
@@ -57,7 +61,23 @@ public:
                            u32 pixel_stride, ScreenInfo& screen_info);
     bool AccelerateDrawBatch(bool is_indexed) override;
 
+    /// For the log: calls from another thread that found nothing to do for the thread
+    /// OpenGL is used on, since this was last asked
+    u32 TakeThreadCallsSpared() {
+        return thread_calls_spared.exchange(0, std::memory_order_relaxed);
+    }
+
 private:
+    /// Whether a flush or an invalidation asked for by another thread than the one OpenGL
+    /// is used on has nothing to do there
+    bool NothingToDoFromOtherThread(PAddr addr, u32 size, bool invalidate);
+    std::atomic<u32> thread_calls_spared{};
+    bool thread_fast_path{std::getenv("AZAHAR_GL_RT_NOFAST") == nullptr};
+    /// AZAHAR_GL_HOST_DEPTH=1, see ShaderProgramManager::UseHostDepthAndScissor
+    bool host_depth_and_scissor{};
+    float host_depth_near{0.f};
+    float host_depth_far{1.f};
+
     /// Syncs pipeline state from PICA registers
     void SyncDrawState();
 
@@ -107,13 +127,40 @@ private:
     OpenGLState state;
     Frontend::EmuWindow& render_window;
     std::vector<std::shared_ptr<ShaderProgramManager>> shader_managers;
+
+public:
+    bool DoIdleWork(bool may_take_long) override;
+
+private:
     std::shared_ptr<ShaderProgramManager> curr_shader_manager{};
+    /// The draw in hand goes to a target that is drawn to in frame after frame (see
+    /// ShaderProgramManager::ApplyTo)
+    bool draw_may_skip{};
+    /// The indices of an indexed draw as they were read (one read: AccelerateDrawBatchInternal)
+    std::unique_ptr<u8[]> index_scratch;
+    std::size_t index_scratch_size{};
+    u64 index_draws_checked{};
+    u8* IndexScratch(std::size_t size);
+    /// PEEL_GL_CHECK_INDEX=1: reads the indices of the draw again and compares
+    void CheckIndexRead(PAddr addr, const u8* used, u32 size, bool wide,
+                        const VertexArrayInfo& info);
+    u32 frame_number{};
+    /// The frames a color buffer (by address) was drawn to without a gap: from the first, to the last
+    struct TargetRun {
+        u32 first;
+        u32 last;
+    };
+    std::unordered_map<u32, TargetRun> target_runs;
     TextureRuntime runtime;
     RasterizerCache res_cache;
 
     OGLVertexArray sw_vao; // VAO for software shader draw
     OGLVertexArray hw_vao; // VAO for hardware shader / accelerate draw
     std::array<bool, 16> hw_vao_enabled_attributes{};
+    /// Last values given to glVertexAttrib4f per input register (generic attribute values are
+    /// context state, so only a change needs the call). NaN-initialised so the first call happens.
+    std::array<std::array<float, 4>, 16> default_attrib_cache;
+    bool default_attrib_cache_on = true;
 
     OGLStreamBuffer vertex_buffer;
     OGLStreamBuffer uniform_buffer;

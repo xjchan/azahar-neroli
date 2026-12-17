@@ -35,6 +35,10 @@ class EmuWindow;
 
 namespace VideoCore {
 
+namespace GlRenderThread {
+class Host;
+}
+
 /// Measured on hardware to be 2240568 timer cycles or 4481136 ARM11 cycles
 constexpr u64 FRAME_TICKS = 4481136ull;
 
@@ -99,6 +103,7 @@ public:
         WriteOtherReference,  ///< To something else it read
         WriteBesideReference, ///< To a page it reads from, but not to what it read of it
         WriteGpuWritten,      ///< To a page that what is still to be decoded may write
+        WriteBesideGpuWritten, ///< To such a page, but not to what is written of it
         Count,
     };
 
@@ -121,6 +126,11 @@ public:
     /// thread of the game waits for the decoder, and emulated time may run on while it works
     [[nodiscard]] bool CompletesEarly() const;
 
+    /// Whether commands go to the decoder's thread now: not while a movie is recorded or
+    /// played back.  Memory-page tracking consults this before it can use the
+    /// read-beside-GPU-writes shortcut outside the GL render thread.
+    [[nodiscard]] bool UsesDecoder() const;
+
     /// Updates GPU display framebuffer configuration using the specified parameters.
     void SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info);
 
@@ -132,6 +142,11 @@ public:
 
     /// Writes the provided value to the GPU virtual address.
     void WriteReg(VAddr addr, u32 data);
+
+    /// Writes a run of consecutive registers, waiting for the GPU once instead of once a
+    /// register.  A trigger register still waits and is dispatched individually so ordering
+    /// stays what WriteReg gives it.
+    void WriteRegs(VAddr addr, const u32* data, std::size_t count);
 
     /// Returns a mutable reference to the renderer.
     [[nodiscard]] VideoCore::RendererBase& Renderer();
@@ -173,13 +188,15 @@ public:
     /// Releases the renderer (for GL context destroy in libretro)
     void ReleaseRenderer();
 
+    /// Runs `work` on the thread that may use the renderer and returns when it is done: here,
+    /// unless OpenGL has a thread of its own (VideoCore::GlRenderThread), then there, behind
+    /// everything handed over before
+    void RunOnGpuThread(const std::function<void()>& work);
+
 private:
     void DecoderLoop();
     void StopDecoder();
     void ReportDecoderWaits();
-    /// Whether commands go to the decoder's thread now: not while a movie is recorded or
-    /// played back
-    [[nodiscard]] bool UsesDecoder() const;
     /// Waits for the image of the VBlank before to have been composed
     void WaitForPresent();
     /// The buffer of the top screen a transfer or copy fills, or 0: for the pacing rule
@@ -241,6 +258,9 @@ private:
     friend class FrameLiveness;
     friend class RightEyeDisabler;
     struct Impl;
+    /// The thread OpenGL is used on where it has one of its own (it is the decoder's then),
+    /// see VideoCore::GlRenderThread
+    std::unique_ptr<GlRenderThread::Host> gl_host;
     std::unique_ptr<Impl> impl;
 
     /// Translates the address of a GPU buffer as the GSP module does, or returns std::nullopt when

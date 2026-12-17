@@ -8,6 +8,7 @@
 #include <string>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <fmt/format.h>
 #include <nihstro/shader_bytecode.h>
 #include "common/assert.h"
@@ -319,10 +320,11 @@ public:
     GLSLGenerator(const std::set<Subroutine>& subroutines, const ProgramCode& program_code,
                   const SwizzleData& swizzle_data, u32 main_offset,
                   const RegGetter& inputreg_getter, const RegGetter& outputreg_getter,
-                  bool sanitize_mul, KnownBools known_bools)
+                  bool sanitize_mul, KnownBools known_bools, bool inline_branches)
         : subroutines(subroutines), program_code(program_code), swizzle_data(swizzle_data),
           main_offset(main_offset), inputreg_getter(inputreg_getter),
-          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), known_bools(known_bools) {
+          outputreg_getter(outputreg_getter), sanitize_mul(sanitize_mul), known_bools(known_bools),
+          inline_branches(inline_branches) {
 
         Generate();
     }
@@ -418,7 +420,24 @@ private:
      * Adds code that calls a subroutine.
      * @param subroutine the subroutine to call.
      */
+    void CompileBranch(const Subroutine& branch) {
+        // Only structured IF/LOOP bodies with a natural return can fall through
+        // into the caller. Calls and jumps retain their own scope and control flow.
+        if (inline_branches && branch.exit_method == ExitMethod::AlwaysReturn &&
+            branch.labels.empty() && branch.begin < branch.end && inline_depth < 8 &&
+            inlined.insert(&branch).second) {
+            ++inline_depth;
+            CompileRange(branch.begin, branch.end);
+            --inline_depth;
+        } else {
+            CallSubroutine(branch);
+        }
+    }
+
     void CallSubroutine(const Subroutine& subroutine) {
+        if (inline_branches && referenced.insert(&subroutine).second) {
+            definitions.push_back(&subroutine);
+        }
         if (subroutine.exit_method == ExitMethod::AlwaysEnd) {
             shader.AddLine("{}();", subroutine.GetName());
             shader.AddLine("return true;");
@@ -814,7 +833,7 @@ private:
                                                          : GetSubroutine(else_offset, endif_offset);
                         shader.AddLine("{{");
                         ++shader.scope;
-                        CallSubroutine(branch_sub);
+                        CompileBranch(branch_sub);
                         --shader.scope;
                         shader.AddLine("}}");
                         if (branch_sub.exit_method == ExitMethod::AlwaysEnd) {
@@ -828,7 +847,7 @@ private:
                 ++shader.scope;
 
                 auto& if_sub = GetSubroutine(if_offset, else_offset);
-                CallSubroutine(if_sub);
+                CompileBranch(if_sub);
                 offset = else_offset - 1;
 
                 if (instr.flow_control.num_instructions != 0) {
@@ -837,7 +856,7 @@ private:
                     ++shader.scope;
 
                     auto& else_sub = GetSubroutine(else_offset, endif_offset);
-                    CallSubroutine(else_sub);
+                    CompileBranch(else_sub);
                     offset = endif_offset - 1;
 
                     if (if_sub.exit_method == ExitMethod::AlwaysEnd &&
@@ -864,7 +883,7 @@ private:
                 ++shader.scope;
 
                 auto& loop_sub = GetSubroutine(offset + 1, instr.flow_control.dest_offset + 1);
-                CallSubroutine(loop_sub);
+                CompileBranch(loop_sub);
                 offset = instr.flow_control.dest_offset;
 
                 --shader.scope;
@@ -953,8 +972,14 @@ private:
         --shader.scope;
         shader.AddLine("}}\n");
 
-        // Add definitions for all subroutines
-        for (const auto& subroutine : subroutines) {
+        // Calls discovered while emitting a definition can append other definitions.
+        if (!inline_branches) {
+            for (const auto& subroutine : subroutines) {
+                definitions.push_back(&subroutine);
+            }
+        }
+        for (std::size_t i = 0; i < definitions.size(); ++i) {
+            const Subroutine& subroutine = *definitions[i];
             std::set<u32> labels = subroutine.labels;
 
             shader.AddLine("bool {}() {{", subroutine.GetName());
@@ -1015,6 +1040,11 @@ private:
     const RegGetter& outputreg_getter;
     const bool sanitize_mul;
     const KnownBools known_bools;
+    const bool inline_branches;
+    unsigned inline_depth{};
+    std::set<const Subroutine*> inlined;
+    std::set<const Subroutine*> referenced;
+    std::vector<const Subroutine*> definitions;
 
     ShaderWriter shader;
 };
@@ -1022,13 +1052,14 @@ private:
 std::string DecompileProgram(const ProgramCode& program_code, const SwizzleData& swizzle_data,
                              u32 main_offset, const RegGetter& inputreg_getter,
                              const RegGetter& outputreg_getter, bool sanitize_mul,
-                             Pica::ShaderSetup::BoolSpecialization known_bools) {
+                             Pica::ShaderSetup::BoolSpecialization known_bools, bool inline_branches) {
 
     try {
         auto subroutines =
             ControlFlowAnalyzer(program_code, main_offset, known_bools).MoveSubroutines();
         GLSLGenerator generator(subroutines, program_code, swizzle_data, main_offset,
-                                inputreg_getter, outputreg_getter, sanitize_mul, known_bools);
+                                inputreg_getter, outputreg_getter, sanitize_mul, known_bools,
+                                inline_branches);
         return generator.MoveShaderCode();
     } catch (const DecompileFail& exception) {
         LOG_INFO(HW_GPU, "Shader decompilation failed: {}", exception.what());

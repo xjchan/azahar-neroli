@@ -8,9 +8,12 @@
 
 #pragma once
 
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <glad/glad.h>
 
@@ -87,8 +90,10 @@ struct ShaderDiskCacheDump {
 
 class ShaderDiskCache {
 public:
-    explicit ShaderDiskCache(u64 title_id, bool separable);
-    ~ShaderDiskCache() = default;
+    /// `file_suffix` keeps the files of this cache apart from those of a cache without it, for
+    /// shaders that are generated another way from the same registers
+    explicit ShaderDiskCache(u64 title_id, bool separable, const std::string& file_suffix = {});
+    ~ShaderDiskCache();
 
     /// Loads transferable cache. If file has a old version or on failure, it deletes the file.
     std::optional<std::vector<ShaderDiskCacheRaw>> LoadTransferable();
@@ -113,6 +118,10 @@ public:
 
     /// Saves a dump entry to the precompiled file. Does not check for collisions.
     void SaveDumpToFile(u64 unique_identifier, GLuint program, bool sanitize_mul);
+
+    /// The same for a binary that has been taken from a program already
+    void SaveDumpBinaryToFile(u64 unique_identifier, GLenum binary_format,
+                              std::span<const u8> binary, bool sanitize_mul);
 
     /// Serializes virtual precompiled shader cache file to real file
     void SaveVirtualPrecompiledFile();
@@ -183,6 +192,9 @@ private:
     template <typename T>
     bool LoadArrayFromPrecompiled(T* data, std::size_t length) {
         u8* data_view = reinterpret_cast<u8*>(data);
+        if (length > (decompressed_precompiled_cache.size() - decompressed_precompiled_cache_offset) / sizeof(T)) {
+            return false;
+        }
         std::copy_n(decompressed_precompiled_cache.data() + decompressed_precompiled_cache_offset,
                     length * sizeof(T), data_view);
         decompressed_precompiled_cache_offset += length * sizeof(T);
@@ -211,7 +223,7 @@ private:
     std::size_t decompressed_precompiled_cache_offset = 0;
 
     // Stored transferable shaders
-    std::unordered_map<u64, ShaderDiskCacheRaw> transferable;
+    std::unordered_set<u64> transferable;
 
     // The cache has been loaded at boot
     bool tried_to_load{};
@@ -221,8 +233,13 @@ private:
     u64 program_id{};
     std::string title_id;
 
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+    int directory_lock{-1};
+#endif
     FileUtil::IOFile transferable_file;
     FileUtil::IOFile precompiled_file;
+    struct ProgramSync;
+    std::unique_ptr<ProgramSync> program_sync;
 };
 
 } // namespace OpenGL

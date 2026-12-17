@@ -11,6 +11,7 @@
 
 #include "citra_libretro/environment.h"
 #include "citra_libretro/libretro_vk.h"
+#include "citra_libretro/vk_gl_bridge.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/settings.h"
@@ -174,8 +175,22 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
     VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (has_custom_border_color) {
-        custom_border_color_features.customBorderColors = VK_TRUE;
-        custom_border_color_features.customBorderColorWithoutFormat = VK_TRUE;
+        // Only ask for what the device has (PanVK lacks customBorderColorWithoutFormat, and
+        // asking for it fails vkCreateDevice with VK_ERROR_FEATURE_NOT_PRESENT)
+        VkPhysicalDeviceCustomBorderColorFeaturesEXT supported{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported;
+        auto vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)get_instance_proc_addr(
+            instance, "vkGetPhysicalDeviceFeatures2");
+        if (vkGetPhysicalDeviceFeatures2) {
+            vkGetPhysicalDeviceFeatures2(gpu, &query);
+        } else {
+            supported.customBorderColors = VK_TRUE;
+        }
+        custom_border_color_features.customBorderColors = supported.customBorderColors;
+        custom_border_color_features.customBorderColorWithoutFormat =
+            supported.customBorderColorWithoutFormat;
         custom_border_color_features.pNext = enabled_features.pNext;
         enabled_features.pNext = &custom_border_color_features;
     }
@@ -706,6 +721,94 @@ void PresentWindow::Present(Frame* frame) {
     persistent_libretro_image.create_info =
         static_cast<VkImageViewCreateInfo>(output_view_create_info);
 
+    if (LibRetro::VkBridge::Active()) {
+        // Copy the frame into the shared (dma-buf) image, in order on the renderer's own
+        // scheduler, and wait for it so the GL side can read it right away.
+        const vk::Image dst{reinterpret_cast<VkImage>(
+            LibRetro::VkBridge::AcquireCopyTarget(frame->width, frame->height))};
+        if (dst) {
+            const vk::Image src = frame->image;
+            const u32 w = frame->width, h = frame->height;
+            scheduler.Record([src, dst, w, h](vk::CommandBuffer cmdbuf) {
+                const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+                const std::array pre{
+                    vk::ImageMemoryBarrier{
+                        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite |
+                                         vk::AccessFlagBits::eTransferWrite,
+                        .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                        .oldLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                        .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = src,
+                        .subresourceRange = range,
+                    },
+                    vk::ImageMemoryBarrier{
+                        .srcAccessMask = vk::AccessFlagBits::eNone,
+                        .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                        .oldLayout = vk::ImageLayout::eUndefined,
+                        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = dst,
+                        .subresourceRange = range,
+                    },
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                       vk::PipelineStageFlagBits::eTransfer,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, pre);
+                const vk::ImageCopy copy{
+                    .srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .srcOffset = {0, 0, 0},
+                    .dstSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+                    .dstOffset = {0, 0, 0},
+                    .extent = {w, h, 1},
+                };
+                cmdbuf.copyImage(src, vk::ImageLayout::eTransferSrcOptimal, dst,
+                                 vk::ImageLayout::eTransferDstOptimal, copy);
+                const std::array post{
+                    vk::ImageMemoryBarrier{
+                        .srcAccessMask = vk::AccessFlagBits::eTransferRead,
+                        .dstAccessMask = vk::AccessFlagBits::eShaderRead,
+                        .oldLayout = vk::ImageLayout::eTransferSrcOptimal,
+                        .newLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = src,
+                        .subresourceRange = range,
+                    },
+                    vk::ImageMemoryBarrier{
+                        .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                        .dstAccessMask = vk::AccessFlagBits::eMemoryRead,
+                        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+                        .newLayout = vk::ImageLayout::eGeneral,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .image = dst,
+                        .subresourceRange = range,
+                    },
+                };
+                cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                       vk::PipelineStageFlagBits::eAllCommands,
+                                       vk::DependencyFlagBits::eByRegion, {}, {}, post);
+            });
+            // Hand the copy over as a sync_fd the GL side waits on (on the GPU); without one,
+            // wait for it here on the CPU.
+            const vk::Semaphore done{
+                reinterpret_cast<VkSemaphore>(LibRetro::VkBridge::CopyDoneSemaphore())};
+            const u64 tick = scheduler.CurrentTick();
+            scheduler.Flush(done);
+            bool handed_over = false;
+            if (done) {
+                scheduler.WaitWorker(); // the signal operation must be queued before export
+                handed_over = LibRetro::VkBridge::ExportCopyDone();
+            }
+            if (!handed_over) {
+                scheduler.Wait(tick);
+            }
+        }
+    }
+
     vulkan_intf->set_image(vulkan_intf->handle, &persistent_libretro_image, 0, nullptr,
                            instance.GetGraphicsQueueFamilyIndex());
 
@@ -788,6 +891,10 @@ void MasterSemaphoreLibRetro::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore
     // Get a fence from the pool
     const vk::Fence fence = GetFreeFence();
 
+    // The GL bridge's copy-done semaphore is the one signal kept (exported as a sync_fd)
+    const bool bridge_signal =
+        signal && static_cast<VkSemaphore>(signal) ==
+                      reinterpret_cast<VkSemaphore>(LibRetro::VkBridge::CopyDoneSemaphore());
     // Strip semaphores - RetroArch handles frame sync, we track resources internally
     const vk::SubmitInfo submit_info = {
         .waitSemaphoreCount = 0,
@@ -795,8 +902,8 @@ void MasterSemaphoreLibRetro::SubmitWork(vk::CommandBuffer cmdbuf, vk::Semaphore
         .pWaitDstStageMask = nullptr,
         .commandBufferCount = 1u,
         .pCommandBuffers = &cmdbuf,
-        .signalSemaphoreCount = 0,
-        .pSignalSemaphores = nullptr,
+        .signalSemaphoreCount = bridge_signal ? 1u : 0u,
+        .pSignalSemaphores = bridge_signal ? &signal : nullptr,
     };
 
     // Use LibRetro's queue coordination

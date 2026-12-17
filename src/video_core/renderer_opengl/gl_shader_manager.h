@@ -20,6 +20,8 @@ namespace Pica::Shader {
 union UserConfig;
 }
 
+namespace Pica::Shader::Generator { struct FSUniformData; }
+
 namespace OpenGL {
 
 class Driver;
@@ -52,9 +54,36 @@ public:
 
     void UseFragmentShader(const Pica::RegsInternal& config, const Pica::Shader::UserConfig& user);
 
-    void ApplyTo(OpenGLState& state, bool accurate_mul);
+    /// Has fragment shaders leave to the host what it can do itself before it runs them: depth
+    /// through the depth range of the viewport where that can express it, and a scissor that
+    /// keeps the inside of a rectangle through the scissor test. The caller has set the depth
+    /// of clip space to run from zero to one and sets the depth range and the scissor rectangle
+    /// of each draw to match (see RasterizerOpenGL::Draw). Asked for before any manager is made.
+    static void UseHostDepthAndScissor(bool use);
+    [[nodiscard]] static bool UsesHostDepthAndScissor();
+
+    /// False if the program of the shaders in use is not there yet (see
+    /// AZAHAR_GL_ASYNC_SHADERS): the draw is then to be left out
+    /// may_skip: the draw goes to a screen-sized target, so with AZAHAR_GL_ASYNC_SHADERS=3 it may
+    /// be left out once the wait of this frame is used up (anything else is always waited for)
+    [[nodiscard]] bool ApplyTo(OpenGLState& state, bool accurate_mul, bool may_skip = false);
+
+    /// With AZAHAR_GL_ASYNC_SHADERS=3: true (draws to screen-sized targets may be left out)
+    [[nodiscard]] bool SkipsDrawsWhenBusy() const;
+
+    /// A frame has been shown: the wait that mode 3 allows a frame starts again
+    void BeginFrame();
+
+    /// Tells the fragment shader in use from others (for measurements)
+    u64 CurrentFragmentShader() const;
+    void UploadDirectFSUniforms(const Pica::Shader::Generator::FSUniformData& data,
+                                const OpenGLState& state);
 
     u64 GetProgramID() const;
+
+    /// See VideoCore::RasterizerInterface::DoIdleWork: makes one of the programs that the
+    /// sessions before this one drew with last, and lets go of programs when memory is short
+    bool DoIdleWork(bool may_take_long);
 
 private:
     Frontend::EmuWindow& emu_window;

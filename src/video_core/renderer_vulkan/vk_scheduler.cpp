@@ -2,6 +2,9 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <cstdlib>
+#include <dlfcn.h>
+#include <map>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -351,12 +354,49 @@ Scheduler::Scheduler(const Instance& instance)
 
 Scheduler::~Scheduler() = default;
 
+
+// ---- temporary: where does the main thread wait on the GPU (AZAHAR_VK_WAITSTAT=1) ----
+namespace {
+struct WaitStat {
+    bool on = std::getenv("AZAHAR_VK_WAITSTAT") != nullptr;
+    std::mutex m;
+    std::map<std::pair<int, uintptr_t>, std::pair<u64, double>> by_site; // kind,caller -> n, ms
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+};
+WaitStat& WS() {
+    static WaitStat w;
+    return w;
+}
+void WaitStatAdd(int kind, void* caller, std::chrono::steady_clock::time_point start) {
+    auto& w = WS();
+    const auto now = std::chrono::steady_clock::now();
+    const double ms = std::chrono::duration<double, std::milli>(now - start).count();
+    const uintptr_t off = reinterpret_cast<uintptr_t>(caller);
+    std::scoped_lock lk{w.m};
+    auto& e = w.by_site[{kind, off}];
+    e.first++;
+    e.second += ms;
+    if (now - w.last > std::chrono::seconds(5)) {
+        w.last = now;
+        std::string s;
+        uintptr_t base = 0;
+        if (Dl_info info{}; dladdr(reinterpret_cast<void*>(&WaitStatAdd), &info) && info.dli_fbase)
+            base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+        for (auto& [k, v] : w.by_site)
+            if (v.second > 1.0)
+                s += fmt::format(" [{} {:#x} n={} {:.0f}ms]", k.first == 0 ? "Wait" : "Worker",
+                                 k.second - base, v.first, v.second);
+        LOG_INFO(Render_Vulkan, "WAITSTAT 5s:{}", s);
+        w.by_site.clear();
+    }
+}
+} // namespace
 void Scheduler::Flush(vk::Semaphore signal, vk::Semaphore wait) {
     // When flushing, we only send data to the worker thread; no waiting is necessary.
     SubmitExecution(signal, wait);
 }
 
-void Scheduler::Finish(vk::Semaphore signal, vk::Semaphore wait) {
+__attribute__((noinline)) void Scheduler::Finish(vk::Semaphore signal, vk::Semaphore wait) {
     CITRA_TRACE_SCOPE("Vulkan::Finish");
     // When finishing, we need to wait for the submission to have executed on the device.
     const u64 presubmit_tick = CurrentTick();
@@ -372,6 +412,7 @@ void Scheduler::WaitWorker() {
     MICROPROFILE_SCOPE(Vulkan_WaitForWorker);
     CITRA_TRACE_SCOPE("Vulkan::WaitWorker");
     CITRA_HITCH_SCOPE(RenderThread);
+    const auto ws_start = std::chrono::steady_clock::now();
     DispatchWork();
 
     // Ensure the queue is drained.
@@ -383,14 +424,19 @@ void Scheduler::WaitWorker() {
     // Now wait for execution to finish.
     // This needs to be done in the same order as WorkerThread.
     std::scoped_lock el{execution_mutex};
+    if (WS().on)
+        WaitStatAdd(1, __builtin_return_address(0), ws_start);
 }
 
 void Scheduler::Wait(u64 tick) {
+    const auto ws_start = std::chrono::steady_clock::now();
     if (tick >= master_semaphore->CurrentTick()) {
         // Make sure we are not waiting for the current tick without signalling
         Flush();
     }
     master_semaphore->Wait(tick);
+    if (WS().on)
+        WaitStatAdd(0, __builtin_return_address(0), ws_start);
 }
 
 #ifdef CITRA_ENABLE_TRACE_MARKERS

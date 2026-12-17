@@ -37,6 +37,7 @@ struct RendererSettings {
     // Renderer
     std::atomic_bool bg_color_update_requested{false};
     std::atomic_bool shader_update_requested{false};
+    std::atomic_bool resolution_update_requested{false};
 };
 
 class RendererBase : NonCopyable {
@@ -72,6 +73,11 @@ public:
     /// one asked for, or a lower one while the GPU cannot keep up with it, see GovernResolution
     Common::ResolutionScale GetResolutionScaleFactor();
 
+    /// The scale the bottom screen is rendered at: one of its own where that is asked for,
+    /// else the top screen's (GetResolutionScaleFactor). What it applies to is found by the
+    /// rasterizer cache from the display buffers the game copies each screen into.
+    Common::ResolutionScale GetBottomResolutionScaleFactor();
+
     /// Returns the MSAA sample count
     u8 GetSampleCount() const;
 
@@ -95,6 +101,11 @@ public:
     /// The rest of it: ends the frame for the emulation (speed limit, statistics, input). On
     /// the emulation thread.
     void EndEmulatedFrame();
+
+    /// For a renderer whose ComposeFrame leaves the image for the emulation thread to show
+    /// (OpenGL with a thread of its own): shows the newest one that is composed. On the
+    /// emulation thread, at a VBlank, when the image of the VBlank before is composed.
+    virtual void PresentComposed() {}
 
     f32 GetCurrentFPS() const {
         return current_fps;

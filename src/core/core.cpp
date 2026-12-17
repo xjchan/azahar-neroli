@@ -59,6 +59,7 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/hw/aes/key.h"
 #include "core/loader/loader.h"
+#include "core/memory.h"
 #include "core/movie.h"
 #include "core/savestate.h"
 #ifdef ENABLE_SCRIPTING
@@ -70,6 +71,38 @@
 #include "video_core/renderer_base.h"
 
 namespace Core {
+
+// The Korean SMT IV build expands its bloom quad beyond the upper screen.
+// Keep the bloom pass and align its four edges with the 400x240 image.
+static void ApplySmtIvKoreanGhostingFix(System& system, Kernel::Process& process) {
+    if (process.codeset->program_id != 0x00040000000F6100ULL) {
+        return;
+    }
+
+    struct Instruction {
+        VAddr address;
+        u32 original;
+        u32 replacement;
+    };
+    static constexpr Instruction instructions[] = {
+        {0x001DD458, 0xEEB11A40, 0xEEB01A43},
+        {0x001DD45C, 0xEE300A21, 0xEEB00A61},
+        {0x001DD464, 0xEEF12A60, 0xEEF02A43},
+        {0x001DD468, 0xEE700A82, 0xEEF00A42},
+    };
+    auto& memory = system.Memory();
+    // Check the entire signature first, including on restores of older save states.
+    for (const auto& instruction : instructions) {
+        if (memory.Read32(process, instruction.address) != instruction.original) {
+            return;
+        }
+    }
+    for (const auto& instruction : instructions) {
+        memory.Write32(process, instruction.address, instruction.replacement);
+    }
+    system.InvalidateCacheRange(0x001DD458, 0x14);
+    LOG_INFO(Core, "Applied Korean SMT IV ghosting fix");
+}
 
 /*static*/ System System::s_instance;
 
@@ -554,6 +587,7 @@ System::ResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::st
         }
     }
     kernel->SetCurrentProcess(process);
+    ApplySmtIvKoreanGhostingFix(*this, *process);
 #if CITRA_ARCH(arm64)
     if (ahead_translation) {
         ahead_translation->Begin(*process);
@@ -1014,6 +1048,12 @@ void System::ApplySettings() {
         auto& settings = gpu->Renderer().Settings();
         settings.bg_color_update_requested = true;
         settings.shader_update_requested = true;
+        static float last_resolution_factor = -1.f;
+        const float resolution_factor = Settings::values.resolution_factor.GetValue();
+        if (resolution_factor != last_resolution_factor) {
+            last_resolution_factor = resolution_factor;
+            settings.resolution_update_requested = true;
+        }
     }
 
     if (IsPoweredOn()) {
@@ -1152,6 +1192,9 @@ void System::serialize(Archive& ar, const unsigned int file_version) {
         ar & cheats_pid;
         timing->UnlockEventQueue();
         cheat_engine.Connect(cheats_pid);
+        if (auto process = kernel->GetProcessById(cheats_pid)) {
+            ApplySmtIvKoreanGhostingFix(*this, *process);
+        }
 
         if (Settings::values.custom_textures) {
             custom_tex_manager->FindCustomTextures();

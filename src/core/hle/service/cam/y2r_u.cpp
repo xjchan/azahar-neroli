@@ -522,6 +522,7 @@ void Y2R_U::StartConversion(Kernel::HLERequestContext& ctx) {
                                                  Memory::FlushMode::FlushAndInvalidate);
 
     HW::Y2R::PerformConversion(system.Memory(), conversion);
+    system.frame_limiter.NoteVideoConversion(system.CoreTiming().GetGlobalTimeUs());
 
     if (is_busy_conversion) {
         system.CoreTiming().RemoveEvent(completion_signal_event);

@@ -2,11 +2,14 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstdlib>
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/renderer_base.h"
 #include "video_core/renderer_opengl/gl_driver.h"
+#include "video_core/renderer_opengl/gl_pass_stats.h"
+#include "video_core/renderer_opengl/gl_present_skip.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_texture_mailbox.h"
 #include "video_core/renderer_opengl/gl_texture_runtime.h"
@@ -111,7 +114,7 @@ static constexpr std::array<FormatTuple, 8> CUSTOM_TUPLES = {{
     glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    if (!debug_name.empty()) {
+    if (!debug_name.empty() && glObjectLabel) {
         glObjectLabel(GL_TEXTURE, texture.handle, debug_name.size(), debug_name.data());
     }
 
@@ -125,6 +128,17 @@ TextureRuntime::TextureRuntime(const Driver& driver_, VideoCore::RendererBase& r
     for (std::size_t i = 0; i < draw_fbos.size(); ++i) {
         draw_fbos[i].Create();
         read_fbos[i].Create();
+    }
+    // 1: 3D scenes (targets drawn with depth) that are only shown shrunk are drawn at the size
+    // they are shown at. 2: every target shown only shrunk, post-processing ones too.
+    const char* half = std::getenv("AZAHAR_GL_HALF_SCALE_TARGETS");
+    half_scale_targets = half && (half[0] == '1' || half[0] == '2');
+    half_scale_without_depth = half && half[0] == '2';
+    if (half_scale_targets) {
+        LOG_INFO(Render_OpenGL,
+                 "Render targets shown only shrunk are rendered at half scale ({}) "
+                 "(AZAHAR_GL_HALF_SCALE_TARGETS)",
+                 half_scale_without_depth ? "all of them" : "3D scenes, drawn with depth");
     }
 }
 
@@ -193,6 +207,7 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
                            VideoCore::PixelFormatAsString(dst_format));
 
     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
+    PassStats::Note(PassStats::Pass::Reinterpret, u64{copy.extent.width} * copy.extent.height);
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
         return blit_helper.ConvertDS24S8ToRGBA8(source, dest, copy);
     } else if (src_format == PixelFormat::RGBA4 && dst_format == PixelFormat::RGB5A1) {
@@ -253,6 +268,7 @@ void TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
                            clear.value.color.r(), clear.value.color.g(), clear.value.color.b(),
                            clear.value.color.a());
 
+    PassStats::Note(PassStats::Pass::Clear, clear.texture_rect.GetArea());
     if (ClearTextureWithoutFbo(surface, clear)) {
         return;
     }
@@ -315,6 +331,7 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
         dest.texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
 
     for (const auto& copy : copies) {
+        PassStats::Note(PassStats::Pass::Copy, u64{copy.extent.width} * copy.extent.height);
         glCopyImageSubData(source.Handle(), src_textarget, copy.src_level, copy.src_offset.x,
                            copy.src_offset.y, copy.src_layer, dest.Handle(), dest_textarget,
                            copy.dst_level, copy.dst_offset.x, copy.dst_offset.y, copy.dst_layer,
@@ -326,6 +343,15 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
 bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
                                   const VideoCore::TextureBlit& blit) {
     const DebugScope scope(*this, Common::Vec4f{}, "TextureRuntime::BlitTextures");
+    PassStats::Note(PassStats::Pass::Blit, blit.dst_rect.GetArea());
+
+    // Match the PICA box filter in one draw directly from the scaled source.
+    if (blit.native_src_rect && driver.IsOpenGLES() && source.pixel_format == PixelFormat::RGBA8 &&
+        dest.pixel_format == PixelFormat::RGBA8 && source.texture_type == TextureType::Texture2D &&
+        dest.texture_type == TextureType::Texture2D && source.sample_count == 1 &&
+        !dest.IsCustom() && dest.sample_count == 1 && blit_helper.DownscaleRGBA8(source, dest, blit)) {
+        return true;
+    }
 
     // Must resolve images first
     // Todo(wunk): Add a "dirty" flag for msaa resolves to avoid redundant image resolves
@@ -348,10 +374,47 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
     // Note: shadow map is treated as RGBA8 format in PICA, as well as in the rasterizer cache, but
     // doing linear intepolation componentwise would cause incorrect value.
     const GLbitfield buffer_mask = MakeBufferMask(source.type);
-    constexpr GLenum filter = GL_NEAREST;
-    glBlitFramebuffer(blit.src_rect.left, blit.src_rect.bottom, blit.src_rect.right,
-                      blit.src_rect.top, blit.dst_rect.left, blit.dst_rect.bottom,
-                      blit.dst_rect.right, blit.dst_rect.top, buffer_mask, filter);
+    auto src = blit.src_rect;
+    GLenum filter = GL_NEAREST;
+    if (blit.native_src_rect) {
+        const auto& guest = *blit.native_src_rect;
+        if (!source.IsUnscaled()) {
+            // Resolve the requested region into the surface's existing guest-size texture.
+            // Filtering a 4:1 (or fractional) host rectangle directly only reads the middle
+            // samples, rather than the four guest pixels of the PICA box filter.
+            source.Attach(GL_DRAW_FRAMEBUFFER, blit.src_level, blit.src_layer, 0);
+            glBlitFramebuffer(src.left, src.bottom, src.right, src.top, guest.left, guest.bottom,
+                              guest.right, guest.top, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            source.Attach(GL_READ_FRAMEBUFFER, blit.src_level, blit.src_layer, 0);
+            dest.Attach(GL_DRAW_FRAMEBUFFER, blit.dst_level, blit.dst_layer);
+        }
+        src = guest;
+        filter = GL_LINEAR; // A 2:1 linear blit averages the four guest texels.
+    }
+    if (PresentSkip::NoPreload() && buffer_mask == GL_COLOR_BUFFER_BIT && &source != &dest &&
+        dest.texture_type == TextureType::Texture2D && dest.sample_count <= 1 &&
+        !dest.IsCustom()) {
+        // PEEL_GL_NO_PRELOAD_FULL_OVERWRITE: a blit into all of the destination level (its
+        // image is GetScaledWidth x GetScaledHeight, see Surface) clears it first, without a
+        // scissor (off here), so that a tiler does not load what it held into its tiles
+        const u32 level_width = std::max(dest.GetScaledWidth() >> blit.dst_level, 1u);
+        const u32 level_height = std::max(dest.GetScaledHeight() >> blit.dst_level, 1u);
+        const auto& d = blit.dst_rect;
+        if (std::min(d.left, d.right) == 0 && std::max(d.left, d.right) == level_width &&
+            std::min(d.bottom, d.top) == 0 && std::max(d.bottom, d.top) == level_height) {
+            state.color_mask.red_enabled = true;
+            state.color_mask.green_enabled = true;
+            state.color_mask.blue_enabled = true;
+            state.color_mask.alpha_enabled = true;
+            state.Apply();
+            glClear(GL_COLOR_BUFFER_BIT);
+            PresentSkip::counts.clears_blit++;
+            PresentSkip::counts.clear_px += u64{level_width} * level_height;
+        }
+    }
+    glBlitFramebuffer(src.left, src.bottom, src.right, src.top, blit.dst_rect.left,
+                      blit.dst_rect.bottom, blit.dst_rect.right, blit.dst_rect.top, buffer_mask,
+                      filter);
 
     return true;
 }
@@ -388,7 +451,8 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceParams& param
         texture_type == VideoCore::TextureType::CubeMap ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
 
     textures[0] = MakeHandle(target, width, height, levels, 1, tuple, DebugName(false));
-    if (!res_scale.IsNative()) {
+    // (A half scale target at 1x is smaller than the guest image and needs its own image too)
+    if (!IsUnscaled()) {
         textures[1] = MakeHandle(target, GetScaledWidth(), GetScaledHeight(), levels, 1, tuple,
                                  DebugName(true, false));
     }
@@ -441,6 +505,7 @@ GLuint Surface::Handle(u32 index) const noexcept {
 
 GLuint Surface::CopyHandle() noexcept {
     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::CopyHandle");
+    PassStats::Note(PassStats::Pass::Feedback, u64{GetScaledWidth()} * GetScaledHeight());
 
     if (!copy_texture.handle) {
         copy_texture = MakeHandle(GL_TEXTURE_2D, GetScaledWidth(), GetScaledHeight(), levels, 1,
@@ -460,6 +525,7 @@ GLuint Surface::CopyHandle() noexcept {
 void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
                      const VideoCore::StagingData& staging) {
     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::Upload");
+    PassStats::Note(PassStats::Pass::Upload, upload.texture_rect.GetArea());
 
     ASSERT(stride * GetFormatBytesPerPixel(pixel_format) % 4 == 0);
 
@@ -482,7 +548,10 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
         .src_rect = upload.texture_rect,
         .dst_rect = Scaling().Rect(upload.texture_rect),
     };
-    if (!res_scale.IsNative() && !runtime->blit_helper.Filter(*this, blit)) {
+    // The texture filters scale by res_scale on both axes; a half scale image is filled the
+    // plain way
+    if (!IsUnscaled() &&
+        (half_scale_x || half_scale_y || !runtime->blit_helper.Filter(*this, blit))) {
         BlitScale(blit, true);
     }
 }
@@ -533,6 +602,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
 void Surface::Download(const VideoCore::BufferTextureCopy& download,
                        const VideoCore::StagingData& staging, [[maybe_unused]] bool wait) {
     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::Download");
+    PassStats::Note(PassStats::Pass::Download, download.texture_rect.GetArea());
 
     ASSERT(stride * GetFormatBytesPerPixel(pixel_format) % 4 == 0);
 
@@ -540,8 +610,8 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
     const u32 unscaled_height = download.texture_rect.GetHeight();
     glPixelStorei(GL_UNPACK_ROW_LENGTH, unscaled_width);
 
-    // Scale down upscaled data before downloading it
-    if (!res_scale.IsNative()) {
+    // Scale down upscaled data (or up, half scale data) before downloading it
+    if (!IsUnscaled()) {
         const VideoCore::TextureBlit blit = {
             .src_level = download.texture_level,
             .dst_level = download.texture_level,
@@ -648,7 +718,10 @@ void Surface::ScaleUp(Common::ResolutionScale new_scale, u8 new_sample_count) {
         res_scale = new_scale;
         textures[1] = MakeHandle(GL_TEXTURE_2D, GetScaledWidth(), GetScaledHeight(), levels, 1,
                                  tuple, DebugName(true));
-        for (u32 level = 0; level < levels; level++) {
+        // (A surface that was never given anything has nothing to take along: one that is made
+        // to be filled from a scaled surface comes here before its first contents, every frame
+        // where a game samples its depth buffer as a texture)
+        for (u32 level = 0; level < levels && !given_regions.empty(); level++) {
             const VideoCore::TextureBlit blit = {
                 .src_level = level,
                 .dst_level = level,
@@ -676,6 +749,7 @@ u32 Surface::GetInternalBytesPerPixel() const {
 
 void Surface::BlitScale(const VideoCore::TextureBlit& blit, bool up_scale) {
     const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::BlitScale (UpScale:{})", up_scale);
+    PassStats::Note(PassStats::Pass::Scale, blit.dst_rect.GetArea());
 
     const u32 fbo_index = FboIndex(type);
 
@@ -699,6 +773,7 @@ Framebuffer::Framebuffer(TextureRuntime& runtime, const VideoCore::FramebufferPa
                          const Surface* color, const Surface* depth)
     : VideoCore::FramebufferParams{params},
       res_scale{color ? color->res_scale : (depth ? depth->res_scale : Common::ResolutionScale{})},
+      scale{color ? color->Scaling() : (depth ? depth->Scaling() : VideoCore::SurfaceScale{})},
       sample_count{color ? color->sample_count : (depth ? depth->sample_count : 1u)} {
 
     if (shadow_rendering && !color) {
@@ -803,6 +878,14 @@ Sampler::Sampler(TextureRuntime&, VideoCore::SamplerParams params) {
 }
 
 Sampler::~Sampler() = default;
+
+bool DebugScope::LabelWanted() {
+    static const bool skip_unused = [] {
+        const char* env = std::getenv("AZAHAR_GL_INVALIDATE_MEMO");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return !skip_unused || Settings::values.renderer_debug.GetValue();
+}
 
 DebugScope::DebugScope(TextureRuntime& runtime, Common::Vec4f, std::string_view label)
     : local_scope_depth{Settings::values.renderer_debug ? global_scope_depth++ : 0} {

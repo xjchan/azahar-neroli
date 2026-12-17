@@ -40,6 +40,13 @@ struct Profile {
     u8 has_gl_nv_fragment_shader_interlock{};
     u8 has_gl_intel_fragment_shader_ordering{};
     u8 has_gl_nv_fragment_shader_barycentric{};
+    /// OpenGL ES: the combiner stages compute in medium precision, 16-bit floats where the GPU
+    /// has them (as the SPIR-V generator's half_combiners). Colours have eight bits on the
+    /// console and are rounded to them after every stage. Texture coordinates, depth and
+    /// lighting keep high precision.
+    u8 gl_half_combiners{};
+    u8 gl_light_bounds{};
+    u8 gl_direct_fs_uniforms{};
 
     u8 vk_disable_spirv_optimizer{};
     u8 vk_use_spirv_generator{};

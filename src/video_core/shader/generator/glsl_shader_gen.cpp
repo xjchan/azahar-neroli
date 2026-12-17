@@ -132,7 +132,7 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
 
     if (is_output && separable_shader) {
         // gl_PerVertex redeclaration is required for separate shader object
-        out += "out gl_PerVertex {\n";
+        out += "#if !defined(GL_ES)\nout gl_PerVertex {\n";
         // Apple Silicon GPU drivers optimize more aggressively, which can create
         // too much variance and cause visual artifacting in games like Pokemon.
 #ifdef __APPLE__
@@ -143,7 +143,7 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
         if (use_clip_planes) {
             out += "    float gl_ClipDistance[2];\n";
         }
-        out += "};\n";
+        out += "};\n#endif\n";
     }
 
     return out;
@@ -152,7 +152,7 @@ static std::string GetVertexInterfaceDeclaration(bool is_output, bool use_clip_p
 std::string GenerateTrivialVertexShader(bool use_clip_planes, bool separable_shader, bool wide) {
     std::string out;
     if (separable_shader) {
-        out += "#extension GL_ARB_separate_shader_objects : enable\n";
+        out += "#if !defined(GL_ES)\n#extension GL_ARB_separate_shader_objects : enable\n#endif\n";
     }
 
     out +=
@@ -218,7 +218,7 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
 
     std::string out;
     if (separable_shader) {
-        out += "#extension GL_ARB_separate_shader_objects : enable\n";
+        out += "#if !defined(GL_ES)\n#extension GL_ARB_separate_shader_objects : enable\n#endif\n";
     }
 
     const bool wide = config.state.wide_top_screen != 0;
@@ -243,7 +243,8 @@ std::string GenerateVertexShader(const ShaderSetup& setup, const PicaVSConfig& c
     auto program_source =
         DecompileProgram(setup.GetProgramCode(), setup.GetSwizzleData(), config.state.main_offset,
                          get_input_reg, get_output_reg, extra.sanitize_mul,
-                         {config.state.bool_uniform_mask, config.state.bool_uniform_values});
+                         {config.state.bool_uniform_mask, config.state.bool_uniform_values},
+                         extra.inline_branches);
 
     if (program_source.empty()) {
         return "";
@@ -465,7 +466,7 @@ std::string GenerateFixedGeometryShader(const PicaFixedGSConfig& config,
 
     std::string out;
     if (separable_shader) {
-        out += "#extension GL_ARB_separate_shader_objects : enable\n";
+        out += "#if !defined(GL_ES)\n#extension GL_ARB_separate_shader_objects : enable\n#endif\n";
     }
 
     out += R"(

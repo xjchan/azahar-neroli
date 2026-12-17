@@ -1267,6 +1267,10 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         clear_color.float32[1] = Settings::values.bg_green.GetValue();
         clear_color.float32[2] = Settings::values.bg_blue.GetValue();
     }
+    if (settings.resolution_update_requested.exchange(false)) {
+        rasterizer.FlushAll();
+        LOG_INFO(Render_Vulkan, "Rebuilt render targets for a new resolution factor");
+    }
     if (settings.shader_update_requested.exchange(false)) {
         ReloadPipeline(layout.render_3d_mode);
     }

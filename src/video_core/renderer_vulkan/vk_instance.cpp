@@ -483,12 +483,15 @@ bool Instance::CreateDevice() {
     shader_stencil_export =
         add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME, (without & 4) != 0, left_out);
     external_memory_host =
-        add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME, (without & 8) != 0, left_out);
+        add_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+                      (without & 8) != 0 || is_arm,
+                      "broken/function pointer unavailable on the Mali libmali loader");
     tooling_info = add_extension(VK_EXT_TOOLING_INFO_EXTENSION_NAME, is_moltenvk,
                                  "function pointer is not exposed by MoltenVK");
     const bool has_timeline_semaphores =
-        add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME, is_qualcomm || is_turnip,
-                      "it is broken on Qualcomm drivers");
+        add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME,
+                      is_qualcomm || is_turnip || is_arm,
+                      "it is broken on Qualcomm and the Mali libmali loader");
     const bool has_portability_subset = add_extension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
     const bool has_extended_dynamic_state =
         (without & 1) != 0
@@ -668,6 +671,8 @@ bool Instance::CreateDevice() {
     } else {
         device_chain.unlink<vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT>();
     }
+    LOG_INFO(Render_Vulkan, "Pipeline creation cache control: {}",
+             pipeline_creation_cache_control);
 
     if (external_memory_host) {
         PROP_GET(vk::PhysicalDeviceExternalMemoryHostPropertiesEXT, minImportedHostPointerAlignment,

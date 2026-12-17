@@ -168,6 +168,8 @@ struct ExtraVSConfig {
     u8 sanitize_mul;
     u8 separable_shader;
 
+    bool inline_branches{};
+
     // Load operations to apply to the input vertex data
     std::array<AttribLoadFlags, 16> load_flags;
 };

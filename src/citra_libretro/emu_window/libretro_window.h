@@ -57,6 +57,11 @@ public:
     /// When true, SwapBuffers() is suppressed (used during savestate drain loops)
     bool suppressPresentation = false;
 
+    /// PEEL_GL_SKIP_UNCHANGED_PRESENT: has the frontend show the frame it was handed last once
+    /// more (a dupe), where it can and that is what it would be shown. See
+    /// OpenGL::PresentSkip::FrontendHooks.
+    bool RepeatFrame();
+
     /// Get cursor state for rendering a touch crosshair on the bottom screen.
     CursorInfo GetCursorInfo() const override;
 
@@ -68,6 +73,9 @@ private:
     int height;
 
     bool submittedFrame = false;
+
+    /// PEEL_GL_SKIP_UNCHANGED_PRESENT: a cursor was drawn over the frame handed over last
+    bool cursorDrawn = false;
 
     // Hack to ensure stuff runs on the main thread
     bool doCleanFrame = false;

@@ -89,6 +89,7 @@ typedef struct stat file_stat_t;
 
 #include <algorithm>
 #include <sys/stat.h>
+#include "common/frame_trace.h"
 
 #ifndef S_ISDIR
 #define S_ISDIR(m) (((m) & S_IFMT) == S_IFDIR)
@@ -1449,6 +1450,7 @@ bool IOFile::Flush() {
 }
 
 std::size_t IOFile::ReadImpl(void* data, std::size_t length, std::size_t elem_size) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::FileRead};
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();
@@ -1496,6 +1498,7 @@ static std::size_t pread(int fd, void* buf, std::size_t count, uint64_t offset) 
 #endif
 
 std::size_t IOFile::ReadAtImpl(void* data, std::size_t byte_count, std::size_t offset) {
+    const Common::FrameTrace::Scope trace{Common::FrameTrace::Cat::FileRead};
     if (!IsOpen()) {
         m_good = false;
         return std::numeric_limits<std::size_t>::max();

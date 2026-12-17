@@ -5,13 +5,21 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #include <cstring>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #include "common/archives.h"
 #include "common/hacks/hack_manager.h"
+#include "common/frame_trace.h"
 #include "common/hitch_tracker.h"
 #include "common/microprofile.h"
 #include "common/thread.h"
@@ -25,6 +33,7 @@
 #include "video_core/debug_utils/debug_utils.h"
 #include "video_core/frame_liveness.h"
 #include "video_core/frame_state_dump.h"
+#include "video_core/gl_render_thread.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_debugger.h"
 #include "video_core/gpu_impl.h"
@@ -137,13 +146,58 @@ MICROPROFILE_DEFINE(GPU_CmdlistProcessing, "GPU", "Cmdlist Processing", MP_RGB(1
 /// Whether the commands a game sends are decoded on a thread of their own while the game goes
 /// on. The way it is done where it has run, Android on arm64; elsewhere not until it has been
 /// tried there. Not with OpenGL, whose calls work only on the thread that has its context.
-static bool WantsDecoderThread() {
+static bool WantsDecoderThread(bool gl_thread) {
+    if (gl_thread) {
+        // (Prototype, asked for by the environment: see VideoCore::GlRenderThread)
+        return true;
+    }
 #if defined(__ANDROID__) && defined(__aarch64__)
     return Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::OpenGL &&
            (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LegacyGpuDecoding) == 0;
 #else
-    return false;
+    // The decoder has run on Android arm64; elsewhere it is opt-in until it has been tried.
+    return std::getenv("NEROLI_GPU_DECODER") != nullptr;
 #endif
+}
+
+/// The thread OpenGL is used on, with its context current, where the environment asks for one
+static std::unique_ptr<GlRenderThread::Host> StartGlHost() {
+#if defined(__GLIBC__)
+    {
+        // Blocks of 32 KiB and more each get a mapping of their own, which goes back to the
+        // system the moment it is freed. The driver keeps its shaders in blocks of that size,
+        // by the thousand, and compiling one frees as many again: left in the allocator's
+        // arenas they stayed there as holes (40 to 110 MiB that nothing could use). Only
+        // where OpenGL has a thread of its own. AZAHAR_MALLOC_MMAP_THRESHOLD=<bytes>, 0 to
+        // leave the allocator as it is.
+        static const bool once = [] {
+            if (!GlRenderThread::Requested()) {
+                return false;
+            }
+            const char* const value = std::getenv("AZAHAR_MALLOC_MMAP_THRESHOLD");
+            const long threshold = value != nullptr ? std::strtol(value, nullptr, 10) : 32768;
+            if (threshold > 0) {
+                mallopt(M_MMAP_THRESHOLD, static_cast<int>(threshold));
+            }
+            return true;
+        }();
+        (void)once;
+    }
+#endif
+    if (!GlRenderThread::Requested() ||
+        Settings::GetWorkingGraphicsAPI() != Settings::GraphicsAPI::OpenGL) {
+        return nullptr;
+    }
+    if (!GlRenderThread::CaptureShareContext()) {
+        return nullptr;
+    }
+    auto host = std::make_unique<GlRenderThread::Host>();
+    bool made = false;
+    host->Run([&made] { made = GlRenderThread::MakeWorkerCurrent(); });
+    if (!made) {
+        return nullptr;
+    }
+    return host;
 }
 
 GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
@@ -151,11 +205,29 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     : right_eye_disabler{std::make_unique<RightEyeDisabler>(*this)},
       work_rules{std::make_unique<WorkRules>()},
       frame_liveness{work_rules->Add(std::make_unique<FrameLiveness>(*this))},
-      impl{std::make_unique<Impl>(system, emu_window, secondary_window)} {
+      gl_host{StartGlHost()}, impl{[&] {
+          std::unique_ptr<Impl> made;
+          if (gl_host) {
+              // The renderer and all it has is made where it is used
+              gl_host->Run([&] {
+                  made = std::make_unique<Impl>(system, emu_window, secondary_window);
+              });
+          } else {
+              made = std::make_unique<Impl>(system, emu_window, secondary_window);
+          }
+          return made;
+      }()} {
     // The rules that find work that need not be done. This is the one place they are named:
     // a new rule is a class behind VideoCore::WorkRule and a line here. Their order does not
     // matter, each is told of everything and votes.
-    work_rules->Add(std::make_unique<RepeatedEyeRule>());
+    // A diagnostic trade-off: with the GPU decoder the rule's ~5 us a draw runs on the
+    // critical thread, while the GPU may have room for the second eye. Keep the draws when
+    // asked (NEROLI_KEEP_REPEATED_EYE=1), so the cost can be measured against the GPU's.
+    const char* const keep_repeated_eye = std::getenv("NEROLI_KEEP_REPEATED_EYE");
+    if (keep_repeated_eye == nullptr || keep_repeated_eye[0] == '\0' ||
+        keep_repeated_eye[0] == '0') {
+        work_rules->Add(std::make_unique<RepeatedEyeRule>());
+    }
     work_rules->Add(std::make_unique<RepeatedRunRule>());
     work_rules->Add(std::make_unique<TwinPassRule>());
 
@@ -169,7 +241,7 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
     impl->pica.SetWorkRules(work_rules.get());
     CITRA_FRAME_DUMP_GAME_START();
 
-    if (WantsDecoderThread()) {
+    if (WantsDecoderThread(gl_host != nullptr)) {
         LOG_INFO(HW_GPU, "Commands are decoded on a thread of their own");
         impl->early_completion =
             (Common::TraceMarkers::Experiments2() & Common::TraceMarkers::LateGpuCompletion) == 0 &&
@@ -178,12 +250,55 @@ GPU::GPU(Core::System& system, Frontend::EmuWindow& emu_window,
             LOG_INFO(HW_GPU, "The game is told a command is done when it hands it over");
             impl->memory.TrackGpuReferences(true);
         }
-        impl->decoder = std::thread([this] { DecoderLoop(); });
+        if (gl_host) {
+            if (!impl->early_completion) {
+                LOG_ERROR(HW_GPU, "Render thread: the renderer does not compose apart, the image "
+                                  "will not be right");
+            }
+            gl_host->Post([this] { DecoderLoop(); });
+            impl->decoder = gl_host->TakeThread();
+            GlRenderThread::SetDispatcher(
+                [this](const std::function<void()>& work) { RunOnGpuThread(work); });
+        } else {
+            impl->decoder = std::thread([this] { DecoderLoop(); });
+        }
     }
 }
 
 GPU::~GPU() {
-    StopDecoder();
+    if (!gl_host) {
+        StopDecoder();
+        return;
+    }
+    // The decoding ends, the thread stays: what OpenGL has is given back on it
+    GlRenderThread::SetDispatcher(nullptr);
+    {
+        std::scoped_lock lock{impl->decoder_mutex};
+        impl->stop_decoder = true;
+    }
+    impl->decoder_wake.notify_all();
+    gl_host->WaitPosted();
+    std::thread thread = std::move(impl->decoder);
+    gl_host->Run([this] {
+        impl.reset();
+        GlRenderThread::DestroyWorker();
+    });
+    gl_host->Quit();
+    if (thread.joinable()) {
+        thread.join();
+    }
+}
+
+void GPU::RunOnGpuThread(const std::function<void()>& work) {
+    if (!gl_host || !impl || std::this_thread::get_id() == impl->decoder_id.load()) {
+        work();
+        return;
+    }
+    Impl::QueuedCommand item{};
+    item.call = &work;
+    item.submit_ticks = static_cast<u64>(impl->timing.GetGlobalTicks());
+    impl->Queue(std::move(item));
+    WaitIdle(WaitReason::Other);
 }
 
 namespace {
@@ -213,13 +328,56 @@ inline void SpinPause() {
 #endif
 }
 
+#ifdef __linux__
+void PinCurrentThreadToCpu(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)sched_setaffinity(0, sizeof(set), &set);
+}
+#endif
+
 } // Anonymous namespace
 
 void GPU::DecoderLoop() {
     Common::SetCurrentThreadName("GpuDecoder");
+#ifdef __linux__
+    if (const char* const pin = std::getenv("NEROLI_PIN_THREADS");
+        pin != nullptr && pin[0] == '1') {
+        PinCurrentThreadToCpu(1);
+    }
+#endif
     impl->decoder_id.store(std::this_thread::get_id());
     std::unique_lock lock{impl->decoder_mutex};
+    // Work that can wait (programs made ahead of their first draw, see
+    // OpenGL::ShaderProgramManager::DoIdleWork) is done when nothing is queued and the VBlank
+    // before this one left most of its time unused: AZAHAR_GL_IDLE_WORK_MS, 8 ms of work in
+    // a VBlank at the most, 0 for never.
+    static const u64 idle_work_limit_ns = [] {
+        const char* const value = std::getenv("AZAHAR_GL_IDLE_WORK_MS");
+        return static_cast<u64>((value != nullptr && value[0] != '\0' ? std::atof(value) : 8.0) *
+                                1e6);
+    }();
+    u64 vblank_busy_ns = 0;
+    u64 last_vblank_busy_ns = 0;
     while (true) {
+        if (gl_host && idle_work_limit_ns != 0 && impl->queued.empty() && !impl->stop_decoder &&
+            impl->rasterizer != nullptr && last_vblank_busy_ns < idle_work_limit_ns &&
+            vblank_busy_ns < idle_work_limit_ns) {
+            lock.unlock();
+            const auto idle_start = std::chrono::steady_clock::now();
+            const bool worked = impl->rasterizer->DoIdleWork(true);
+            if (worked) {
+                vblank_busy_ns += static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - idle_start)
+                        .count());
+            }
+            lock.lock();
+            if (worked) {
+                continue;
+            }
+        }
         if (impl->queued.empty() && !impl->stop_decoder && !impl->early_completion) {
             // The game waits for this command to be done, and the next one mostly comes
             // within the time it takes to go to sleep and be woken: looked for a little while
@@ -249,8 +407,10 @@ void GPU::DecoderLoop() {
         impl->working_raised.clear();
         lock.unlock();
         const auto start = std::chrono::steady_clock::now();
-        const bool is_command = !next.is_swap && !next.is_present;
-        if (next.is_present) {
+        const bool is_command = !next.is_swap && !next.is_present && !next.call;
+        if (next.call) {
+            (*next.call)();
+        } else if (next.is_present) {
             const u64 lag = static_cast<u64>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(start - next.queued_at)
                     .count());
@@ -303,6 +463,19 @@ void GPU::DecoderLoop() {
                 std::memory_order_relaxed);
             impl->decoder_commands.fetch_add(1, std::memory_order_relaxed);
         }
+        {
+            const u64 busy = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - start)
+                                                  .count());
+            Common::FrameTrace::Add(Common::FrameTrace::Cat::GlBusy, busy);
+            vblank_busy_ns += busy;
+            if (next.is_present) {
+                last_vblank_busy_ns = std::exchange(vblank_busy_ns, 0);
+                if (gl_host && impl->rasterizer != nullptr) {
+                    impl->rasterizer->DoIdleWork(false);
+                }
+            }
+        }
         impl->done_seq.store(next.seq);
         if (next.list_copy.capacity() != 0 || next.called_lists.capacity() != 0 ||
             next.called_bytes.capacity() != 0 || next.snapshot_pages.capacity() != 0 ||
@@ -313,7 +486,10 @@ void GPU::DecoderLoop() {
             Impl::GiveSpare(impl->spare.called_lists, next.called_lists, true);
             Impl::GiveSpare(impl->spare.called_bytes, next.called_bytes, true);
             Impl::GiveSpare(impl->spare.snapshot_pages, next.snapshot_pages, true);
-            Impl::GiveSpare(impl->spare.snapshot_bytes, next.snapshot_bytes, false);
+            // (Each as large as the largest set of pages ever copied, a megabyte and more in
+            // some scenes: no more of them kept than a frame's commands use)
+            Impl::GiveSpare(impl->spare.snapshot_bytes, next.snapshot_bytes, false,
+                            Impl::MOST_SPARE_SNAPSHOTS);
         }
         if (is_command && impl->early_completion) {
             if (!next.early && !impl->working_raised.empty()) {
@@ -459,6 +635,13 @@ Result GPU::Submit(const Service::GSP::Command& command) {
         // Whether the list's draws were followed, so that only the pages they read of those
         // the game keeps writing are copied for it (below)
         bool draws_followed = false;
+        // What the list's draws write (its render targets): closed to the game from the
+        // hand-over on, as what a fill, a transfer or a copy writes. Left open, the game could
+        // write there before the decoder has drawn (it was told the list was done), and a
+        // surface the list makes would later be written back over what the game put there
+        // (Mario Kart 7: its heap, in a render target it had given back).
+        std::vector<std::pair<PAddr, u32>> list_targets;
+        bool list_targets_unknown = false;
         if (command.id == CommandId::SubmitCmdList) {
             const auto& list = command.submit_gpu_cmdlist;
             const auto address = VirtualToPhysicalAddress(list.address, list.size);
@@ -498,17 +681,28 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                     if (!Pica::PicaCore::TakeCalledLists(impl->memory, item.list_copy.data(),
                                                          list_size, readable, impl->list_scan,
                                                          draws_followed, item.called_lists,
-                                                         item.called_bytes)) {
+                                                         item.called_bytes, list_targets,
+                                                         list_targets_unknown)) {
                         // Too many to take along: the game goes on when they are decoded
                         may_tell_early = false;
                         impl->called_not_all++;
-                        // (And the draws behind them were not seen)
+                        // (And the draws behind them were not seen, nor the framebuffer
+                        // registers written there)
                         draws_followed = false;
                         impl->list_scan_draws_known = false;
+                        impl->list_scan.targets_known = false;
+                        impl->list_scan.targets_rewritten = 0;
                     }
                     if (draws_followed) {
                         impl->memory.NoteDrawsFollowed(
                             std::exchange(impl->list_scan.draws_followed, 0));
+                    }
+                    if (list_targets_unknown) {
+                        // Where it draws is not known: the game goes on when it is decoded
+                        if (may_tell_early) {
+                            impl->early_skipped_targets++;
+                        }
+                        may_tell_early = false;
                     }
                     impl->called_take_ns +=
                         static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -523,18 +717,29 @@ Result GPU::Submit(const Service::GSP::Command& command) {
                         std::max(item.called_bytes.size(), impl->called_bytes_room * 15 / 16);
                 } else {
                     impl->list_scan_draws_known = false;
+                    impl->list_scan.targets_known = false;
+                    impl->list_scan.targets_rewritten = 0;
                 }
             } else {
                 may_tell_early = false;
                 impl->list_scan_draws_known = false;
+                impl->list_scan.targets_known = false;
+                impl->list_scan.targets_rewritten = 0;
             }
         } else if (command.id != CommandId::MemoryFill) {
             pace_target = PaceTargetOf(command);
         }
-        impl->memory.ArmGpuReferences(command.id == CommandId::SubmitCmdList, is_transfer,
-                                      impl->queued_seq, impl->done_seq.load(), source_addr,
-                                      source_size, written, draws_followed, item.snapshot_pages,
-                                      item.snapshot_bytes);
+        if (command.id == CommandId::SubmitCmdList) {
+            impl->memory.ArmGpuReferences(true, is_transfer, impl->queued_seq,
+                                          impl->done_seq.load(), source_addr, source_size,
+                                          list_targets, draws_followed, item.snapshot_pages,
+                                          item.snapshot_bytes);
+        } else {
+            impl->memory.ArmGpuReferences(false, is_transfer, impl->queued_seq,
+                                          impl->done_seq.load(), source_addr, source_size,
+                                          written, draws_followed, item.snapshot_pages,
+                                          item.snapshot_bytes);
+        }
     }
     std::vector<Impl::RaisedInterrupt> tell;
     {
@@ -733,6 +938,7 @@ void GPU::WaitForPresent() {
     if (done()) {
         return;
     }
+    const Common::FrameTrace::Scope frame_trace{Common::FrameTrace::Cat::WaitVBlank};
     const auto start = std::chrono::steady_clock::now();
     const auto until = start + HANDOFF_SPIN;
     while (!done() && std::chrono::steady_clock::now() < until) {
@@ -764,6 +970,7 @@ void GPU::WaitIdle(WaitReason reason) {
     }
     impl->touched[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
     if (impl->has_pending.load()) {
+        const Common::FrameTrace::Scope frame_trace{Common::FrameTrace::Cat::WaitGpu};
         const auto start = std::chrono::steady_clock::now();
         // What is left is mostly less than going to sleep and being woken takes
         const auto until = start + HANDOFF_SPIN;
@@ -811,7 +1018,8 @@ void GPU::ReportDecoderWaits() {
         "write to a called list",
         "write to something else it read",
         "write beside what it read",
-        "write to what the gpu writes"};
+        "write to what the gpu writes",
+        "write beside what the gpu writes"};
     // For each: how often it was come by, and of those how often and how long it waited
     std::string waits;
     double waited_ms = 0.0;
@@ -872,6 +1080,7 @@ void GPU::ReportDecoderWaits() {
     const u64 called_taken_bytes = std::exchange(impl->called_taken_bytes, 0);
     const u64 called_not_all = std::exchange(impl->called_not_all, 0);
     const u64 called_take_ns = std::exchange(impl->called_take_ns, 0);
+    const u64 early_skipped_targets = std::exchange(impl->early_skipped_targets, 0);
     waits += fmt::format("; following the lists' jumps at hand-over {:.3f} ms a vblank",
                          static_cast<double>(called_take_ns) / 1e6 / REPORT_VBLANKS);
     if (called_taken != 0 || called.past_the_copies != 0 || called.another_list != 0) {
@@ -884,7 +1093,23 @@ void GPU::ReportDecoderWaits() {
                              called_not_all, called.rewritten, called.from_copy,
                              called.past_the_copies, called.another_list);
     }
+    // (With the stats on: PEEL_GL_STREAM_STATS=1 or AZAHAR_GL_PASS_STATS)
+    static const bool targets_stats = [] {
+        const char* const stream = std::getenv("PEEL_GL_STREAM_STATS");
+        const char* const pass = std::getenv("AZAHAR_GL_PASS_STATS");
+        return (stream != nullptr && stream[0] == '1') ||
+               (pass != nullptr && pass[0] != '\0' && pass[0] != '0');
+    }();
+    if (targets_stats) {
+        waits += fmt::format("; {} lists handed over not told done early for want of knowing "
+                             "where they draw",
+                             early_skipped_targets);
+    }
     waits += work_rules->TakeLeftOutText(REPORT_VBLANKS);
+    if (gl_host) {
+        waits += fmt::format("; {:.1f} calls a vblank went to the OpenGL thread",
+                             static_cast<double>(GlRenderThread::TakeHops()) / REPORT_VBLANKS);
+    }
     const auto [copies_given, copies_read] = impl->memory.TakeSnapshotReadFigures();
     if (copies_given != 0) {
         waits +=
@@ -916,6 +1141,35 @@ void GPU::ReportDecoderWaits() {
     const double commands =
         static_cast<double>(impl->decoder_commands.exchange(0, std::memory_order_relaxed)) /
         REPORT_VBLANKS;
+#if defined(__GLIBC__)
+    {
+        // What the allocator holds: in use, free but kept (in its arenas), in mappings of
+        // their own. What is free but kept is given back to the system when it is more than
+        // 24 MiB: programs that were deleted and what compiling left behind lie in the middle
+        // of the arenas, where the allocator does not let go of them by itself (50 to 80 MiB
+        // in Pokemon Ultra Moon). AZAHAR_MALLOC_TRIM=0 never does, =1 does every time.
+        static const int trim_wanted = [] {
+            const char* const value = std::getenv("AZAHAR_MALLOC_TRIM");
+            return value == nullptr ? 2 : value[0] == '1' ? 1 : value[0] == '0' ? 0 : 2;
+        }();
+        const struct mallinfo2 before = mallinfo2();
+        const bool trim =
+            trim_wanted == 1 || (trim_wanted == 2 && before.fordblks > (std::size_t{24} << 20));
+        double trim_ms = 0.0;
+        if (trim) {
+            const auto start = std::chrono::steady_clock::now();
+            malloc_trim(0);
+            trim_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                                start)
+                          .count();
+        }
+        waits += fmt::format("; malloc holds {} MiB in use, {} free, {} mapped apart, {} from "
+                             "the system{}",
+                             before.uordblks >> 20, before.fordblks >> 20, before.hblkhd >> 20,
+                             before.arena >> 20,
+                             trim ? fmt::format(" (trimmed in {:.1f} ms)", trim_ms) : "");
+    }
+#endif
     LOG_INFO(HW_GPU,
              "Decoder thread, a vblank: {:.2f} ms of work in {:.1f} commands; the emulation "
              "thread waited {:.2f} ms for it: {}",
@@ -1311,52 +1565,66 @@ u32 GPU::ReadReg(VAddr addr) {
 }
 
 void GPU::WriteReg(VAddr addr, u32 data) {
+    WriteRegs(addr, &data, 1);
+}
+
+void GPU::WriteRegs(VAddr addr, const u32* data, std::size_t count) {
+    if (count == 0) {
+        return;
+    }
     WaitIdle(WaitReason::Register);
     // Registers written this way include the ones that select and configure what is displayed
     impl->renderer->NotifyScreenChanged();
 
-    switch (addr & 0xFFFFF000) {
-    case VADDR_LCD: {
-        const u32 offset = addr - VADDR_LCD;
-        const u32 index = offset / sizeof(u32);
-        ASSERT(addr % sizeof(u32) == 0);
-        ASSERT(index < Pica::RegsLcd::NumIds());
-        impl->pica.regs_lcd[index] = data;
-        break;
-    }
-    case VADDR_GPU:
-    case VADDR_GPU + 0x1000: {
-        const u32 offset = addr - VADDR_GPU;
-        const u32 index = offset / sizeof(u32);
-
-        ASSERT(addr % sizeof(u32) == 0);
-        ASSERT(index < Pica::PicaCore::Regs::NUM_REGS);
-        impl->pica.regs.reg_array[index] = data;
-
-        // Handle registers that trigger GPU actions
-        switch (index) {
-        case GPU_REG_INDEX(memory_fill_config[0].trigger):
-            MemoryFill(0, 0);
-            break;
-        case GPU_REG_INDEX(memory_fill_config[1].trigger):
-            MemoryFill(1, 1);
-            break;
-        case GPU_REG_INDEX(display_transfer_config.trigger):
-            MemoryTransfer();
-            break;
-        case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
-            SubmitCmdList(0);
-            break;
-        case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[1]):
-            SubmitCmdList(1);
-            break;
-        default:
+    for (std::size_t i = 0; i < count; i++, addr += sizeof(u32)) {
+        const u32 value = data[i];
+        switch (addr & 0xFFFFF000) {
+        case VADDR_LCD: {
+            const u32 offset = addr - VADDR_LCD;
+            const u32 index = offset / sizeof(u32);
+            ASSERT(addr % sizeof(u32) == 0);
+            ASSERT(index < Pica::RegsLcd::NumIds());
+            impl->pica.regs_lcd[index] = value;
             break;
         }
-        break;
-    }
-    default:
-        UNREACHABLE_MSG("Write to unknown GPU address {:#08X}", addr);
+        case VADDR_GPU:
+        case VADDR_GPU + 0x1000: {
+            const u32 index = (addr - VADDR_GPU) / sizeof(u32);
+
+            ASSERT(addr % sizeof(u32) == 0);
+            ASSERT(index < Pica::PicaCore::Regs::NUM_REGS);
+
+            // Handle registers that trigger GPU actions.  They keep the per-register wait
+            // and dispatch path so a write after a trigger still waits for it.
+            switch (index) {
+            case GPU_REG_INDEX(memory_fill_config[0].trigger):
+            case GPU_REG_INDEX(memory_fill_config[1].trigger):
+            case GPU_REG_INDEX(display_transfer_config.trigger):
+            case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0]):
+            case GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[1]):
+                WaitIdle(WaitReason::Register);
+                impl->pica.regs.reg_array[index] = value;
+                if (index == GPU_REG_INDEX(memory_fill_config[0].trigger)) {
+                    RunOnGpuThread([this] { MemoryFill(0, 0); });
+                } else if (index == GPU_REG_INDEX(memory_fill_config[1].trigger)) {
+                    RunOnGpuThread([this] { MemoryFill(1, 1); });
+                } else if (index == GPU_REG_INDEX(display_transfer_config.trigger)) {
+                    RunOnGpuThread([this] { MemoryTransfer(); });
+                } else if (index == GPU_REG_INDEX(internal.pipeline.command_buffer.trigger[0])) {
+                    RunOnGpuThread([this] { SubmitCmdList(0); });
+                } else {
+                    RunOnGpuThread([this] { SubmitCmdList(1); });
+                }
+                break;
+            default:
+                impl->pica.regs.reg_array[index] = value;
+                break;
+            }
+            break;
+        }
+        default:
+            UNREACHABLE_MSG("Write to unknown GPU address {:#08X}", addr);
+        }
     }
 }
 
@@ -1680,6 +1948,9 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
         // over since the VBlank before, and on no more than that. Its composing of the image
         // goes into the queue in its place, and the frame ends here for the emulation only.
         WaitForPresent();
+        // (Where the image is composed for another thread to show: the one of the VBlank
+        // before, which is done now)
+        impl->renderer->PresentComposed();
         DeliverInterrupts();
         ReportDecoderWaits();
         impl->memory.ApplyLateWrites();
@@ -1733,6 +2004,16 @@ void GPU::VBlankCallback(std::uintptr_t user_data, s64 cycles_late) {
 }
 
 void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow* secondary_window) {
+    if (gl_host && std::this_thread::get_id() != impl->decoder_id.load()) {
+        // The frontend has a new context: the worker's is made anew to share with it, and
+        // the renderer there
+        GlRenderThread::CaptureShareContext();
+        RunOnGpuThread([&] {
+            GlRenderThread::MakeWorkerCurrent();
+            RecreateRenderer(emu_window, secondary_window);
+        });
+        return;
+    }
     WaitIdle();
     // Reset the renderer (this will destroy OpenGL resources)
     impl->renderer.reset();
@@ -1773,6 +2054,13 @@ void GPU::RecreateRenderer(Frontend::EmuWindow& emu_window, Frontend::EmuWindow*
 }
 
 void GPU::ReleaseRenderer() {
+    if (gl_host && std::this_thread::get_id() != impl->decoder_id.load()) {
+        RunOnGpuThread([this] {
+            ReleaseRenderer();
+            GlRenderThread::DestroyWorker();
+        });
+        return;
+    }
     WaitIdle();
     // Just reset the renderer to release OpenGL resources
     // Don't null out rasterizer pointer as it will become dangling

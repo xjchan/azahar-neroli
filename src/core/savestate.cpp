@@ -2,8 +2,13 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <array>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <sstream>
+#include <streambuf>
+#include <vector>
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
 #include "common/archives.h"
@@ -244,15 +249,92 @@ void System::LoadState(u32 slot) {
     ia&* this;
 }
 
-std::vector<u8> System::SaveStateBuffer() const {
-    std::ostringstream sstream{std::ios_base::binary};
-    // Serialize
-    oarchive oa{sstream};
-    oa&* this;
+namespace {
+/// Boost's archive writes through this into a vector, without the string stream's reallocations
+/// and its final copy of the whole 300 MB state.
+class AppendStreamBuf final : public std::streambuf {
+public:
+    explicit AppendStreamBuf(std::vector<u8>& out_) : out{out_} {
+        out.reserve(320 * 1024 * 1024);
+        setp(buffer.data(), buffer.data() + buffer.size());
+    }
+    ~AppendStreamBuf() override {
+        Flush();
+    }
+    void Flush() {
+        const std::size_t n = static_cast<std::size_t>(pptr() - pbase());
+        if (n != 0) {
+            out.insert(out.end(), reinterpret_cast<const u8*>(pbase()),
+                       reinterpret_cast<const u8*>(pbase()) + n);
+        }
+        setp(buffer.data(), buffer.data() + buffer.size());
+    }
 
-    const std::string& str{sstream.str()};
-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
+protected:
+    int_type overflow(int_type ch) override {
+        Flush();
+        if (!traits_type::eq_int_type(ch, traits_type::eof())) {
+            *pptr() = static_cast<char>(ch);
+            pbump(1);
+        }
+        return ch;
+    }
+    std::streamsize xsputn(const char* data, std::streamsize size) override {
+        if (size <= epptr() - pptr()) {
+            std::memcpy(pptr(), data, static_cast<std::size_t>(size));
+            pbump(static_cast<int>(size));
+            return size;
+        }
+        Flush();
+        out.insert(out.end(), reinterpret_cast<const u8*>(data),
+                   reinterpret_cast<const u8*>(data) + size);
+        return size;
+    }
+
+private:
+    std::vector<u8>& out;
+    std::array<char, 1 << 20> buffer;
+};
+
+/// A view of bytes as a stream, without the string stream's copy of them.
+class ReadStreamBuf final : public std::streambuf {
+public:
+    ReadStreamBuf(const u8* data, std::size_t size) {
+        setg(reinterpret_cast<char*>(const_cast<u8*>(data)),
+             reinterpret_cast<char*>(const_cast<u8*>(data)),
+             reinterpret_cast<char*>(const_cast<u8*>(data)) + size);
+    }
+};
+} // Anonymous namespace
+
+std::vector<u8> System::SaveStateBuffer() const {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<u8> raw;
+    {
+        AppendStreamBuf sbuf{raw};
+        std::ostream stream{&sbuf};
+        // Serialize
+        oarchive oa{stream};
+        oa&* this;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+
+    const auto data = std::span<const u8>{raw.data(), raw.size()};
+    // Level 1 with four workers: the default level took 4.5 s on the handheld for 306 MB, the
+    // frontend then writes only ~17 MB.  Loading does not care about the level.
+    s32 level = 1;
+    if (const char* asked = std::getenv("AZAHAR_STATE_ZSTD_LEVEL"); asked && *asked) {
+        level = std::atoi(asked);
+    }
+    auto buffer = Common::Compression::CompressDataZSTDParallel(data, level, 4);
+    const auto t2 = std::chrono::steady_clock::now();
+    const auto ms = [](auto span) {
+        return std::chrono::duration<double, std::milli>(span).count();
+    };
+    LOG_INFO(Core,
+             "Savestate: {} bytes serialized in {:.1f} ms, {} bytes compressed at level {} in "
+             "{:.1f} ms",
+             raw.size(), ms(t1 - t0), buffer.size(), level, ms(t2 - t1));
 
     CSTHeader header{};
     header.filetype = header_magic_bytes;
@@ -280,7 +362,7 @@ std::vector<u8> System::SaveStateBuffer() const {
     return result;
 }
 
-bool System::LoadStateBuffer(std::vector<u8> buffer) {
+bool System::LoadStateBuffer(std::span<const u8> buffer) {
     CSTHeader header;
 
     if (buffer.size() < sizeof(header)) {
@@ -288,7 +370,7 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
 
-    header = *((CSTHeader*)buffer.data());
+    header = *((const CSTHeader*)buffer.data());
 
     if (header.filetype != header_magic_bytes) {
         LOG_ERROR(Core, "Invalid save state");
@@ -307,17 +389,22 @@ bool System::LoadStateBuffer(std::vector<u8> buffer) {
         return false;
     }
 
-    std::vector<u8> state(buffer.begin() + sizeof(CSTHeader), buffer.end());
-    auto decompressed = Common::Compression::DecompressDataZSTD(state);
+    const auto t0 = std::chrono::steady_clock::now();
+    auto decompressed =
+        Common::Compression::DecompressDataZSTD(buffer.subspan(sizeof(CSTHeader)));
+    const auto t1 = std::chrono::steady_clock::now();
 
-    std::istringstream sstream{
-        std::string{reinterpret_cast<char*>(decompressed.data()), decompressed.size()},
-        std::ios_base::binary};
-    decompressed.clear();
-
-    // Deserialize
-    iarchive ia{sstream};
+    // Deserialize (from the decompressed bytes, without a string copy of them)
+    ReadStreamBuf sbuf{decompressed.data(), decompressed.size()};
+    std::istream stream{&sbuf};
+    iarchive ia{stream};
     ia&* this;
+    const auto t2 = std::chrono::steady_clock::now();
+    const auto ms = [](auto span) {
+        return std::chrono::duration<double, std::milli>(span).count();
+    };
+    LOG_INFO(Core, "LoadState: {} bytes decompressed in {:.1f} ms, deserialized in {:.1f} ms",
+             decompressed.size(), ms(t1 - t0), ms(t2 - t1));
 
     return true;
 }

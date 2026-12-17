@@ -11,21 +11,29 @@
 #include "citra_libretro/citra_libretro.h"
 #include "citra_libretro/core_settings.h"
 #include "citra_libretro/environment.h"
+#ifdef ENABLE_VULKAN
+#include "citra_libretro/vk_gl_bridge.h"
+#endif
 #include "citra_libretro/input/input_factory.h"
 #include "common/settings.h"
 #include "core/3ds.h"
 #ifdef ENABLE_OPENGL
+#include "video_core/renderer_opengl/gl_present_skip.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #endif
+#include "video_core/gl_render_thread.h"
 #include "video_core/gpu.h"
 #include "video_core/renderer_software/renderer_software.h"
 
 #ifdef ENABLE_OPENGL
 /// LibRetro expects a "default" GL state.
 void ResetGLState() {
-    // Reset internal state.
-    OpenGL::OpenGLState state{};
-    state.Apply();
+    // Reset internal state. (Not where OpenGL has a thread of its own: the state that is
+    // kept track of is that thread's context's, see VideoCore::GlRenderThread)
+    if (!VideoCore::GlRenderThread::Active()) {
+        OpenGL::OpenGLState state{};
+        state.Apply();
+    }
 
     // Clean up global state.
     if (!Settings::values.use_gles) {
@@ -47,7 +55,9 @@ void ResetGLState() {
     glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ONE, GL_ZERO);
     glBlendColor(0, 0, 0, 0);
 
-    glDisable(GL_COLOR_LOGIC_OP);
+    if (!Settings::values.use_gles) {
+        glDisable(GL_COLOR_LOGIC_OP);
+    }
 
     glDisable(GL_DITHER);
 
@@ -58,12 +68,48 @@ void ResetGLState() {
 }
 #endif
 
+#ifdef ENABLE_OPENGL
+/// The window PEEL_GL_SKIP_UNCHANGED_PRESENT's hooks ask (there is one)
+static EmuWindow_LibRetro* present_window = nullptr;
+#endif
+
 EmuWindow_LibRetro::EmuWindow_LibRetro() {
     strict_context_required = true;
     window_info.type = Frontend::WindowSystemType::LibRetro;
+#ifdef ENABLE_OPENGL
+    present_window = this;
+    OpenGL::PresentSkip::hooks.will_show = [] {
+        return present_window && !present_window->suppressPresentation;
+    };
+    OpenGL::PresentSkip::hooks.repeat = [] {
+        return present_window && present_window->RepeatFrame();
+    };
+#endif
 }
 
-EmuWindow_LibRetro::~EmuWindow_LibRetro() {}
+EmuWindow_LibRetro::~EmuWindow_LibRetro() {
+#ifdef ENABLE_OPENGL
+    if (present_window == this) {
+        present_window = nullptr;
+        OpenGL::PresentSkip::hooks = {};
+    }
+#endif
+}
+
+bool EmuWindow_LibRetro::RepeatFrame() {
+    // Not while nothing is shown (a savestate's drain loop), where the frontend cannot, and
+    // not where a cursor is drawn over the frame, now or on the one handed over last
+    if (suppressPresentation || !LibRetro::CanDupe() || cursorDrawn) {
+        return false;
+    }
+    if (enableEmulatedPointer && tracker && tracker->GetCursorInfo().visible) {
+        return false;
+    }
+    submittedFrame = true;
+    LibRetro::UploadVideoFrame(nullptr, static_cast<unsigned>(width),
+                               static_cast<unsigned>(height), 0);
+    return true;
+}
 
 void EmuWindow_LibRetro::SwapBuffers() {
     if (suppressPresentation)
@@ -73,20 +119,29 @@ void EmuWindow_LibRetro::SwapBuffers() {
     switch (Settings::values.graphics_api.GetValue()) {
     case Settings::GraphicsAPI::OpenGL: {
 #ifdef ENABLE_OPENGL
+        const bool own_thread = VideoCore::GlRenderThread::Active();
         auto current_state = OpenGL::OpenGLState::GetCurState();
         ResetGLState();
+        if (OpenGL::PresentSkip::SkipUnchanged()) {
+            cursorDrawn = enableEmulatedPointer && tracker && tracker->GetCursorInfo().visible;
+        }
         if (enableEmulatedPointer && tracker) {
             tracker->Render(width, height);
         }
         LibRetro::UploadVideoFrame(RETRO_HW_FRAME_BUFFER_VALID, static_cast<unsigned>(width),
                                    static_cast<unsigned>(height), 0);
-        current_state.Apply();
+        if (!own_thread) {
+            current_state.Apply();
+        }
 #endif
         break;
     }
     case Settings::GraphicsAPI::Vulkan: {
 #ifdef ENABLE_VULKAN
         // Cursor is drawn inside the Vulkan render pass (RendererVulkan::DrawCursor)
+        if (LibRetro::VkBridge::Active()) {
+            LibRetro::VkBridge::PresentToGL();
+        }
         LibRetro::UploadVideoFrame(RETRO_HW_FRAME_BUFFER_VALID, static_cast<unsigned>(width),
                                    static_cast<unsigned>(height), 0);
 #endif
@@ -240,6 +295,12 @@ LayoutGeometry ComputeLayoutGeometry() {
     bool emulated_pointer = true;
 
     float scaling = Settings::values.resolution_factor.GetValue();
+    const auto output = LibRetro::FetchVariable("citra_output_resolution_factor", "auto");
+    const auto upscale = Settings::values.screen_upscaling.GetValue();
+    if (output == "2" || upscale == Settings::ScreenUpscaling::SGSR1 ||
+        upscale == Settings::ScreenUpscaling::SGSR1Edge) {
+        scaling = std::max(scaling, 2.0f);
+    }
     bool swapped = Settings::values.swap_screen.GetValue();
 
     switch (Settings::values.layout_option.GetValue()) {

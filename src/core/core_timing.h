@@ -204,6 +204,14 @@ public:
 
         s64 GetDowncount() const;
 
+        /// How many ticks of instructions, as AddTicks takes them, use up what is left of the
+        /// slice. At the console's own clock that is the downcount. At another clock a tick of
+        /// an instruction is not one of the timer's: a program given the downcount itself at
+        /// three times the clock came back with two thirds of its slice left, and went up to an
+        /// event in a row of runs, each over a third of what was left (23 of them for 10,000
+        /// ticks), with a round of all the cores for each.
+        u64 GetInstructionTicksLeft() const;
+
         void ForceExceptionCheck(s64 cycles);
 
         void MoveEvents();
@@ -290,6 +298,9 @@ public:
      * svcGetSystemTick go by, ticks on as before: the instructions take less of it.
      */
     void SetProcessorClockMultiplier(u32 multiplier);
+    void RestoreRequestedProcessorClock() {
+        SetProcessorClockMultiplier(processor_clock_multiplier);
+    }
 
     /**
      * Fits the processor clock of a title that asked for more than the Old 3DS's to what the

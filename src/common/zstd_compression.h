@@ -30,6 +30,13 @@ namespace Common::Compression {
 [[nodiscard]] std::vector<u8> CompressDataZSTD(std::span<const u8> source, s32 compression_level);
 
 /**
+ * The same, on up to `workers` threads (a large save state takes seconds otherwise on the
+ * handheld's A55 cores).  The result is one ordinary Zstandard frame.
+ */
+[[nodiscard]] std::vector<u8> CompressDataZSTDParallel(std::span<const u8> source,
+                                                       s32 compression_level, u32 workers);
+
+/**
  * Compresses a source memory region with Zstandard with the default compression level and returns
  * the compressed data in a vector.
  *

@@ -70,15 +70,18 @@ constexpr bool IsPresentationCause(u8 cause) {
 }
 
 constexpr std::array<const char*, NUM_CATEGORIES> CATEGORY_NAMES{
-    "cpu",      "gpu emu",    "textures",      "shaders", "compose",   "readback", "gpu wait",
-    "gpu late", "render thr", "present queue", "sleep",   "oversleep", "off cpu",
+    "cpu",        "gpu emu",    "pica decode", "draw setup",  "draw rules",
+    "draw state", "vertex shade", "raster submit", "gsp hle",  "textures",
+    "shaders",    "compose",    "readback",    "gpu wait",    "gpu late",
+    "render thr", "present queue", "sleep",    "oversleep",   "off cpu",
 };
 
 constexpr std::array<const char*, NUM_CAUSES> CAUSE_NAMES{
-    "emulated cpu",   "gpu emulation", "texture upload", "shader compile",  "screen compose",
-    "gpu readback",   "gpu wait",      "gpu behind",     "render thread",   "present queue",
-    "sleep",          "oversleep",     "off cpu",        "game frame time", "pipeline compile",
-    "image replaced", "shown late",    "unknown",
+    "emulated cpu",   "gpu emulation", "pica decode",   "draw setup",      "draw rules",
+    "draw state",     "vertex shading", "rasterizer submit", "gsp hle",     "texture upload",
+    "shader compile", "screen compose", "gpu readback", "gpu wait",        "gpu behind",
+    "render thread",  "present queue", "sleep",         "oversleep",       "off cpu",
+    "game frame time", "pipeline compile", "image replaced", "shown late",  "unknown",
 };
 
 constexpr std::size_t Index(Category category) {

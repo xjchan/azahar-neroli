@@ -2,6 +2,8 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <cstdio>
+#include <cstdlib>
 #include "common/assert.h"
 #include "common/bit_set.h"
 #include "video_core/pica/regs_shader.h"
@@ -22,8 +24,16 @@ void ShaderUnit::LoadInput(const ShaderRegs& config, const AttributeBuffer& buff
 }
 
 void ShaderUnit::WriteOutput(const ShaderRegs& config, AttributeBuffer& buffer) {
+    if (std::getenv("AZAHAR_TRACE_HASH") != nullptr)
+        std::fprintf(stderr, "WO this=%p mask=%x bank=%d\n", (void*)this,
+                     static_cast<u32>(config.output_mask), (int)output_bank);
     u32 output_index{};
     for (u32 reg : Common::BitSet<u32>(config.output_mask)) {
+        // A malformed vertex shader can leave bits above the 16 output registers
+        // set in output_mask.  The small-draw hash path reaches this without the
+        // rasterizer's usual clamping, and indexing output[][reg] then crashes.
+        if (reg >= output[output_bank].size() || output_index >= buffer.size())
+            break;
         buffer[output_index++] = output[output_bank][reg];
     }
 }

@@ -300,10 +300,13 @@ void Module::APTInterface::GetSharedFont(Kernel::HLERequestContext& ctx) {
     if (!apt->shared_font_loaded) {
         // On real 3DS, font loading happens on booting. However, we load it on demand to coordinate
         // with CFG region auto configuration, which happens later than APT initialization.
-        if (apt->LoadSharedFont()) {
-            apt->shared_font_loaded = true;
-        } else if (apt->LoadLegacySharedFont()) {
+        // Cavendish: prefer a shared_font.bin the user put in sysdata.  Chinese
+        // fan translations need the ACG/Chinese font, which is not in the
+        // built-in open-source replacement; without this they render garbage.
+        if (apt->LoadLegacySharedFont()) {
             LOG_WARNING(Service_APT, "Loaded shared font by legacy method");
+            apt->shared_font_loaded = true;
+        } else if (apt->LoadSharedFont()) {
             apt->shared_font_loaded = true;
         } else {
             LOG_ERROR(Service_APT, "shared font file missing - go dump it from your 3ds");

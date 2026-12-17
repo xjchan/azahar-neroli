@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <cstdlib>
 #include "common/alignment.h"
 #include "video_core/custom_textures/material.h"
 #include "video_core/rasterizer_cache/surface_base.h"
@@ -10,7 +11,20 @@
 namespace VideoCore {
 
 SurfaceBase::SurfaceBase(const SurfaceParams& params, const SurfaceFlagBits& initial_flag_bits)
-    : SurfaceParams{params}, flags(initial_flag_bits) {}
+    : SurfaceParams{params}, flags(initial_flag_bits) {
+    // PEEL_GL_SKIP_UNCHANGED_PRESENT=1 tells a screen's surface by its modification tick (see
+    // RendererOpenGL::ComposeFrame): each surface then counts from a range of its own, so that
+    // a surface made later in the place of another (the same slot, a recycled texture) never
+    // has a tick the other had. (The ticks are only ever compared for being equal.)
+    static const bool unique_ticks = [] {
+        const char* asked = std::getenv("PEEL_GL_SKIP_UNCHANGED_PRESENT");
+        return asked && asked[0] == '1';
+    }();
+    if (unique_ticks) {
+        static u64 surfaces_made = 0;
+        modification_tick = (++surfaces_made) << 40;
+    }
+}
 
 SurfaceBase::~SurfaceBase() = default;
 

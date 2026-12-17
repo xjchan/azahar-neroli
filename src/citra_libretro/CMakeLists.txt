@@ -9,7 +9,7 @@ add_library(citra_libretro_common OBJECT
         input/input_factory.h
         input/mouse_tracker.cpp
         input/mouse_tracker.h
-        $<$<BOOL:${ENABLE_VULKAN}>: libretro_vk.cpp libretro_vk.h>
+        $<$<BOOL:${ENABLE_VULKAN}>: libretro_vk.cpp libretro_vk.h vk_gl_bridge.cpp vk_gl_bridge.h>
         environment.cpp
         environment.h
         core_settings.cpp
@@ -27,6 +27,7 @@ endif()
 add_library(citra_libretro SHARED
         citra_libretro.cpp
         citra_libretro.h
+        neroli_cia.cpp
         $<TARGET_OBJECTS:citra_libretro_common>)
 
 set_target_properties(citra_libretro PROPERTIES OUTPUT_NAME "azahar_libretro")
@@ -64,6 +65,12 @@ endif()
 
 set_target_properties(citra_libretro PROPERTIES PREFIX "")
 target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO)
+
+option(LIBRETRO_GLES "Use OpenGL ES in the libretro core" OFF)
+if(LIBRETRO_GLES AND NOT ANDROID)
+  target_compile_definitions(citra_libretro_common PRIVATE USING_GLES)
+  target_compile_definitions(citra_libretro PRIVATE USING_GLES)
+endif()
 
 if(ANDROID)
   target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)

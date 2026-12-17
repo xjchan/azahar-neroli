@@ -27,6 +27,8 @@ public:
 
     bool Filter(Surface& surface, const VideoCore::TextureBlit& blit);
 
+    bool DownscaleRGBA8(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit);
+
     bool ConvertDS24S8ToRGBA8(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
 
     bool ConvertRGBA4ToRGB5A1(Surface& source, Surface& dest, const VideoCore::TextureCopy& copy);
@@ -54,6 +56,8 @@ private:
     OGLSampler linear_sampler;
     OGLSampler nearest_sampler;
 
+    OGLProgram box_downscale_program;
+    bool box_downscale_linked{};
     OGLProgram bicubic_program;
     OGLProgram scale_force_program;
     OGLProgram xbrz_program;

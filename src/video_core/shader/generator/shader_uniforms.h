@@ -27,6 +27,8 @@ struct LightSrc {
     alignas(16) Common::Vec3f spot_direction; // negated
     f32 dist_atten_bias;
     f32 dist_atten_scale;
+    // First normalized LUT coordinate in the all-zero tail (2 if no such tail).
+    f32 dist_zero_from;
 };
 
 /**

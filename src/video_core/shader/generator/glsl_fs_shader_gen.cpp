@@ -2,7 +2,9 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <cstddef>
 #include "common/trace_markers.h"
+#include "video_core/shader/generator/shader_uniforms.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 
 namespace Pica::Shader::Generator::GLSL {
@@ -68,6 +70,7 @@ struct LightSrc {
     vec3 spot_direction;
     float dist_atten_bias;
     float dist_atten_scale;
+    float dist_zero_from;
 };
 layout (binding = 2, std140) uniform fs_data {
     int framebuffer_scale;
@@ -116,6 +119,16 @@ FragmentModule::FragmentModule(const FSConfig& config_, const UserConfig& user_,
         DefineBindingsGL();
     }
     DefineHelpers();
+    if (profile.gl_half_combiners) {
+        // The rounding of the combiners, in their precision
+        for (const char* type : {"float", "vec2", "vec3", "vec4"}) {
+            const std::string plain = fmt::format("{0} byteround({0} x)", type);
+            const std::size_t at = out.find(plain);
+            ASSERT(at != std::string::npos);
+            out.replace(at, plain.size(),
+                        fmt::format("mediump {0} byteround(mediump {0} x)", type));
+        }
+    }
     DefineShadowHelpers();
     DefineLightingHelpers();
     DefineProcTexSampler();
@@ -129,12 +142,12 @@ FragmentModule::~FragmentModule() = default;
 std::string FragmentModule::Generate() {
     // We round the interpolated primary color to the nearest 1/255th
     // This maintains the PICA's 8 bits of precision
-    out += R"(
-void main() {
-vec4 rounded_primary_color = byteround(primary_color);
-vec4 primary_fragment_color = vec4(0.0);
-vec4 secondary_fragment_color = vec4(0.0);
-)";
+    const char* half = profile.gl_half_combiners ? "mediump " : "";
+    out += fmt::format("\nvoid main() {{\n"
+                       "{0}vec4 rounded_primary_color = byteround(primary_color);\n"
+                       "{0}vec4 primary_fragment_color = vec4(0.0);\n"
+                       "{0}vec4 secondary_fragment_color = vec4(0.0);\n",
+                       half);
 
     // Do not do any sort of processing if it's obvious we're not going to pass the alpha test
     if (config.framebuffer.alpha_test_func == FramebufferRegs::CompareFunc::Never) {
@@ -158,17 +171,20 @@ vec4 secondary_fragment_color = vec4(0.0);
     // Write shader source to emulate all enabled PICA lights
     WriteLighting();
 
-    out += "vec4 combiner_buffer = vec4(0.0);\n"
-           "vec4 next_combiner_buffer = tev_combiner_buffer_color;\n"
-           "vec4 combiner_output = vec4(0.0);\n";
+    out += fmt::format("{0}vec4 combiner_buffer = vec4(0.0);\n"
+                       "{0}vec4 next_combiner_buffer = tev_combiner_buffer_color;\n"
+                       "{0}vec4 combiner_output = vec4(0.0);\n",
+                       half);
 
-    out += "vec3 color_results_1 = vec3(0.0);\n"
-           "vec3 color_results_2 = vec3(0.0);\n"
-           "vec3 color_results_3 = vec3(0.0);\n";
+    out += fmt::format("{0}vec3 color_results_1 = vec3(0.0);\n"
+                       "{0}vec3 color_results_2 = vec3(0.0);\n"
+                       "{0}vec3 color_results_3 = vec3(0.0);\n",
+                       half);
 
-    out += "float alpha_results_1 = 0.0;\n"
-           "float alpha_results_2 = 0.0;\n"
-           "float alpha_results_3 = 0.0;\n";
+    out += fmt::format("{0}float alpha_results_1 = 0.0;\n"
+                       "{0}float alpha_results_2 = 0.0;\n"
+                       "{0}float alpha_results_3 = 0.0;\n",
+                       half);
 
     // Write shader source to emulate PICA TEV stages
     for (u32 index = 0; index < config.texture.tev_stages.size(); index++) {
@@ -271,6 +287,7 @@ std::string FragmentModule::GetSource(Pica::TexturingRegs::TevStageConfig::Sourc
     case Source::PreviousBuffer:
         return "combiner_buffer";
     case Source::Constant:
+        if (profile.gl_direct_fs_uniforms) return fmt::format("PeelConstColor({})", tev_index);
         return fmt::format("const_color[{}]", tev_index);
     case Source::Previous:
         return "combiner_output";
@@ -428,7 +445,8 @@ void FragmentModule::AppendAlphaCombiner(Pica::TexturingRegs::TevStageConfig::Op
 }
 
 void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) {
-    const auto get_cond = [func]() -> std::string {
+    const bool half = profile.gl_half_combiners != 0;
+    const auto get_cond = [func, half]() -> std::string {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
         switch (func) {
         case CompareFunc::Never:
@@ -443,7 +461,10 @@ void FragmentModule::WriteAlphaTestCondition(FramebufferRegs::CompareFunc func) 
         case CompareFunc::GreaterThanOrEqual: {
             static constexpr std::array op{"!=", "==", ">=", ">", "<=", "<"};
             const auto index = static_cast<u32>(func) - static_cast<u32>(CompareFunc::Equal);
-            return fmt::format("int(combiner_output.a * 255.0) {} alphatest_ref", op[index]);
+            // (Rounded where the alpha is a 16-bit float: 255 times what stands for n/255 in
+            // those may come out a little below n)
+            return fmt::format("int({}(combiner_output.a * 255.0)) {} alphatest_ref",
+                               half ? "round" : "", op[index]);
         }
         default:
             LOG_CRITICAL(Render, "Unknown alpha test condition {}", func);
@@ -465,13 +486,14 @@ void FragmentModule::WriteTevStage(u32 index) {
         AppendColorModifier(stage.color_modifier3, stage.color_source3, index);
 
         // Round the output of each TEV stage to maintain the PICA's 8 bits of precision
-        out += fmt::format(";\nvec3 color_output_{} = byteround(", index);
+        const char* half = profile.gl_half_combiners ? "mediump " : "";
+        out += fmt::format(";\n{}vec3 color_output_{} = byteround(", half, index);
         AppendColorCombiner(stage.color_op);
         out += ");\n";
 
         if (stage.color_op == Pica::TexturingRegs::TevStageConfig::Operation::Dot3_RGBA) {
             // result of Dot3_RGBA operation is also placed to the alpha component
-            out += fmt::format("float alpha_output_{0} = color_output_{0}[0];\n", index);
+            out += fmt::format("{1}float alpha_output_{0} = color_output_{0}[0];\n", index, half);
         } else {
             out += "alpha_results_1 = ";
             AppendAlphaModifier(stage.alpha_modifier1, stage.alpha_source1, index);
@@ -480,7 +502,7 @@ void FragmentModule::WriteTevStage(u32 index) {
             out += ";\nalpha_results_3 = ";
             AppendAlphaModifier(stage.alpha_modifier3, stage.alpha_source3, index);
 
-            out += fmt::format(";\nfloat alpha_output_{} = byteround(", index);
+            out += fmt::format(";\n{}float alpha_output_{} = byteround(", half, index);
             AppendAlphaCombiner(stage.alpha_op);
             out += ");\n";
         }
@@ -652,7 +674,14 @@ void FragmentModule::WriteLighting() {
     // Write the code to emulate each enabled light
     for (u32 light_index = 0; light_index < lighting.src_num; ++light_index) {
         const auto& light_config = lighting.lights[light_index];
-        const std::string light_src = fmt::format("light_src[{}]", light_config.num.Value());
+        const std::string light_src = profile.gl_direct_fs_uniforms
+            ? fmt::format("peel_light_{}", light_index)
+            : fmt::format("light_src[{}]", light_config.num.Value());
+        if (profile.gl_direct_fs_uniforms) {
+            // Load once per light instead of repeatedly inlining the complete struct.
+            out += fmt::format("LightSrc {} = PeelLight({});\n", light_src,
+                               light_config.num.Value());
+        }
 
         // Compute light vector (directional or positional)
         const bool legacy_shaders =
@@ -672,6 +701,17 @@ void FragmentModule::WriteLighting() {
             out += "light_vector = normalize(light_vector);\n";
         }
 
+        // A distance attenuation of zero cancels both RGB contributions. Fresnel alpha
+        // from the last slot is independent of attenuation and must still be evaluated.
+        const bool fresnel_alpha = light_index + 1 == lighting.src_num && lighting.lut_fr.enable &&
+            (lighting.enable_primary_alpha || lighting.enable_secondary_alpha) &&
+            LightingRegs::IsLightingSamplerSupported(lighting.config, LightingRegs::LightingSampler::Fresnel);
+        const bool bounded = profile.gl_light_bounds && light_config.dist_atten_enable && !fresnel_alpha;
+        if (bounded) {
+            out += fmt::format("{{ float dist_coord = clamp({0}.dist_atten_scale * light_distance + "
+                               "{0}.dist_atten_bias, 0.0, 1.0);\n"
+                               "if (!(dist_coord >= {0}.dist_zero_from)) {{\n", light_src);
+        }
         out += fmt::format("spot_dir = {}.spot_direction;\n", light_src);
         out += "half_vector = normalize(view) + light_vector;\n";
 
@@ -713,7 +753,7 @@ void FragmentModule::WriteLighting() {
                                                   "+ {}.dist_atten_bias, 0.0, 1.0)",
                                                   light_src, light_src, light_src);
             const auto sampler = LightingRegs::DistanceAttenuationSampler(light_config.num);
-            dist_atten = fmt::format("LookupLightingLUTUnsigned({}, {})", sampler, index);
+            dist_atten = fmt::format("LookupLightingLUTUnsigned({}, {})", sampler, bounded ? "dist_coord" : index);
         }
 
         if ((light_config.geometric_factor_0 && spec0_used) ||
@@ -846,6 +886,9 @@ void FragmentModule::WriteLighting() {
                                          : (spec0_used ? specular_0 : specular_1);
             out += fmt::format("specular_sum.rgb += {} * (clamp_highlights * {} * {}){};\n", term,
                                dist_atten, spot_atten, shadow_secondary);
+        }
+        if (bounded) {
+            out += "} }\n";
         }
     }
 
@@ -1263,7 +1306,7 @@ float ProcTexNoiseCoef(vec2 x) {
 
 void FragmentModule::DefineExtensions() {
     if (profile.has_separable_shaders) {
-        out += "#extension GL_ARB_separate_shader_objects : enable\n";
+        out += "#if !defined(GL_ES)\n#extension GL_ARB_separate_shader_objects : enable\n#endif\n";
     }
     if (config.framebuffer.shadow_rendering) {
         use_fragment_shader_interlock = true;
@@ -1326,7 +1369,8 @@ void FragmentModule::DefineInterface() {
     };
 
     // Input attributes
-    define_input("vec4 primary_color", Semantic::Color);
+    define_input(profile.gl_half_combiners ? "mediump vec4 primary_color" : "vec4 primary_color",
+                 Semantic::Color);
     define_input("vec2 texcoord0", Semantic::Texcoord0);
     define_input("vec2 texcoord1", Semantic::Texcoord1);
     define_input("vec2 texcoord2", Semantic::Texcoord2);
@@ -1382,9 +1426,75 @@ void FragmentModule::DefineBindingsVK() {
     }
 }
 
+
+// Same FSUniformData bit patterns, delivered through ordinary uniforms so GLES
+// drivers can place frequently used words in their fast uniform registers.
+static std::string DirectFSUniformBlock() {
+    const std::string original{FSUniformBlockDef};
+    const auto at = original.find("layout (binding = 2, std140) uniform fs_data");
+    ASSERT(at != std::string::npos);
+    std::string result = original.substr(0, at);
+    result += fmt::format("uniform highp uvec4 peel_fs_raw[{}];\n", sizeof(FSUniformData) / 16);
+    const auto value = [](std::size_t offset, unsigned components, std::string_view conversion) {
+        constexpr std::string_view lanes{"xyzw"};
+        ASSERT(offset % 4 == 0 && offset % 16 / 4 + components <= 4);
+        return fmt::format("{}(peel_fs_raw[{}].{})", conversion, offset / 16,
+                           lanes.substr(offset % 16 / 4, components));
+    };
+    const auto field = [&](std::string_view name, std::size_t offset, unsigned components,
+                           std::string_view conversion) {
+        result += fmt::format("#define {} ({})\n", name, value(offset, components, conversion));
+    };
+#define PEEL_INT(name) field(#name, offsetof(FSUniformData, name), 1, "int")
+#define PEEL_FLOAT(name, n) field(#name, offsetof(FSUniformData, name), n, "uintBitsToFloat")
+    PEEL_INT(framebuffer_scale); PEEL_INT(alphatest_ref);
+    PEEL_FLOAT(depth_scale, 1); PEEL_FLOAT(depth_offset, 1);
+    PEEL_FLOAT(shadow_bias_constant, 1); PEEL_FLOAT(shadow_bias_linear, 1);
+    PEEL_INT(scissor_x1); PEEL_INT(scissor_y1); PEEL_INT(scissor_x2); PEEL_INT(scissor_y2);
+    PEEL_INT(fog_lut_offset); PEEL_INT(proctex_noise_lut_offset);
+    PEEL_INT(proctex_color_map_offset); PEEL_INT(proctex_alpha_map_offset);
+    PEEL_INT(proctex_lut_offset); PEEL_INT(proctex_diff_lut_offset);
+    PEEL_FLOAT(proctex_bias, 1); PEEL_INT(shadow_texture_bias);
+    PEEL_FLOAT(fog_color, 3); PEEL_FLOAT(proctex_noise_f, 2);
+    PEEL_FLOAT(proctex_noise_a, 2); PEEL_FLOAT(proctex_noise_p, 2);
+    PEEL_FLOAT(lighting_global_ambient, 3); PEEL_FLOAT(tev_combiner_buffer_color, 4);
+    PEEL_FLOAT(tex_lod_bias, 3); PEEL_FLOAT(blend_color, 4);
+#undef PEEL_INT
+#undef PEEL_FLOAT
+
+    const auto array = [&](std::string_view name, std::size_t offset,
+                           std::string_view type, std::string_view conversion) {
+        result += fmt::format("{} {}(int i) {{ return {}(peel_fs_raw[{}+i]); }}\n",
+                              type, name, conversion, offset / 16);
+    };
+    array("PeelLutGroup", offsetof(FSUniformData, lighting_lut_offset), "ivec4", "ivec4");
+    array("PeelConstColor", offsetof(FSUniformData, const_color), "vec4", "uintBitsToFloat");
+    array("PeelBorderColor", offsetof(FSUniformData, tex_border_color), "vec4", "uintBitsToFloat");
+    result += "LightSrc PeelLight(int i) { return LightSrc(";
+    const auto light_value = [&](std::size_t offset, unsigned components) {
+        constexpr std::string_view lanes{"xyzw"};
+        offset += offsetof(FSUniformData, light_src);
+        ASSERT(offset % 16 / 4 + components <= 4);
+        return fmt::format("uintBitsToFloat(peel_fs_raw[{}+i*{}].{})",
+                           offset / 16, sizeof(LightSrc) / 16,
+                           lanes.substr(offset % 16 / 4, components));
+    };
+    result += light_value(offsetof(LightSrc, specular_0), 3) + ",";
+    result += light_value(offsetof(LightSrc, specular_1), 3) + ",";
+    result += light_value(offsetof(LightSrc, diffuse), 3) + ",";
+    result += light_value(offsetof(LightSrc, ambient), 3) + ",";
+    result += light_value(offsetof(LightSrc, position), 3) + ",";
+    result += light_value(offsetof(LightSrc, position_length), 1) + ",";
+    result += light_value(offsetof(LightSrc, spot_direction), 3) + ",";
+    result += light_value(offsetof(LightSrc, dist_atten_bias), 1) + ",";
+    result += light_value(offsetof(LightSrc, dist_atten_scale), 1) + ",";
+    result += light_value(offsetof(LightSrc, dist_zero_from), 1) + "); }\n";
+    return result;
+}
+
 void FragmentModule::DefineBindingsGL() {
     // Uniform and texture buffers
-    out += FSUniformBlockDef;
+    out += profile.gl_direct_fs_uniforms ? DirectFSUniformBlock() : FSUniformBlockDef;
     out += "layout(binding = 3) uniform samplerBuffer texture_buffer_lut_lf;\n";
     out += "layout(binding = 4) uniform samplerBuffer texture_buffer_lut_rg;\n";
     out += "layout(binding = 5) uniform samplerBuffer texture_buffer_lut_rgba;\n\n";
@@ -1476,6 +1586,13 @@ float LookupLightingLUTSigned(int lut_index, float pos) {
     return LookupLightingLUT(lut_index, index, delta);
 }
 )";
+
+    if (profile.gl_direct_fs_uniforms) {
+        const std::string from = "lighting_lut_offset[lut_index >> 2][lut_index & 3]";
+        const auto at = out.find(from);
+        ASSERT(at != std::string::npos);
+        out.replace(at, from.size(), "PeelLutGroup(lut_index >> 2)[lut_index & 3]");
+    }
 
     if (use_fragment_shader_barycentric) {
         out += R"(
@@ -1744,21 +1861,24 @@ void FragmentModule::DefineTexUnitSampler(u32 texture_unit) {
     if (texture_unit < 3) {
         const u32 texcoord_num =
             texture_unit == 2 && config.texture.texture2_use_coord1 ? 1 : texture_unit;
+        const std::string border_color = profile.gl_direct_fs_uniforms
+            ? fmt::format("PeelBorderColor({})", texture_unit)
+            : fmt::format("tex_border_color[{}]", texture_unit);
         if (config.texture.texture_border_color[texture_unit].enable_s) {
             out += fmt::format(R"(
                 if (texcoord{}.x < 0 || texcoord{}.x > 1) {{
-                    return tex_border_color[{}];
+                    return {};
                 }}
                 )",
-                               texcoord_num, texcoord_num, texture_unit);
+                               texcoord_num, texcoord_num, border_color);
         }
         if (config.texture.texture_border_color[texture_unit].enable_t) {
             out += fmt::format(R"(
                 if (texcoord{}.y < 0 || texcoord{}.y > 1) {{
-                    return tex_border_color[{}];
+                    return {};
                 }}
                 )",
-                               texcoord_num, texcoord_num, texture_unit);
+                               texcoord_num, texcoord_num, border_color);
         }
     }
 

@@ -66,7 +66,10 @@ protected:
     };
 
     /// Retrieve the range and the size of the input vertex
-    VertexArrayInfo AnalyzeVertexArray(bool is_indexed, u32 stride_alignment = 1);
+    /// `indices`: when not null, the indices of an indexed draw are taken from there (a copy the
+    /// caller made of them, which it also uploads) and not read from the emulated memory
+    VertexArrayInfo AnalyzeVertexArray(bool is_indexed, u32 stride_alignment = 1,
+                                       const u8* indices = nullptr);
 
     /// What AnalyzeVertexArray gives for a draw whose lowest and highest vertex are known
     VertexArrayInfo MakeVertexArrayInfo(u32 vertex_min, u32 vertex_max, u32 stride_alignment) const;

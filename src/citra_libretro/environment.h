@@ -105,9 +105,13 @@ void SubmitAudio(const int16_t* data, size_t frames);
 
 /// Checks to see if the frontend configuration has been updated.
 bool HasUpdatedConfig();
+bool IsFastForwarding();
 
 /// Returns the current framebuffer.
 uintptr_t GetFramebuffer();
+
+/// Whether the frontend takes a frame with no data as "show the last one once more"
+bool CanDupe();
 
 /// Sets the callback used by GetFramebuffer().
 void SetFramebufferCallback(retro_hw_get_current_framebuffer_t cb);

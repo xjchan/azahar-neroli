@@ -190,8 +190,27 @@ public:
     /// and where it jumps to: followed at hand-over, when the registers themselves are still
     /// those of whatever the decoder is at
     struct ListScanState {
-        enum : u32 { IrqRequest, IrqCompare, IrqAutostop, Size0, Size1, Addr0, Addr1, Count };
+        enum : u32 {
+            IrqRequest,
+            IrqCompare,
+            IrqAutostop,
+            Size0,
+            Size1,
+            Addr0,
+            Addr1,
+            // Where draws write: the framebuffer's formats, addresses and size
+            FbDepthFormat,
+            FbColorFormat,
+            FbDepthAddr,
+            FbColorAddr,
+            FbDims,
+            Count
+        };
         std::array<u32, Count> regs{};
+        /// Whether the framebuffer registers above are as the lists before leave them: not
+        /// after a list that was not followed, until a list has written all of them again
+        bool targets_known{true};
+        u32 targets_rewritten{};
         /// The registers that say where the vertices and indices of a draw are: the first
         /// VERTEX_REGS of the pipeline's (where attribute data begins, the twelve loaders,
         /// the index array, how many vertices and from which one, the two that start a
@@ -219,9 +238,15 @@ public:
     /// With `follow_draws` the registers of ListScanState::vertex are followed as well, and
     /// every draw has the memory system told what vertex and index data it reads, for the
     /// copies of pages the game keeps writing (Memory::MemorySystem::WantCopyOf).
+    /// Every draw (and every vertex given to the immediate mode) adds the color and depth
+    /// buffers it writes to `targets` (once each). `targets_unknown` is set where that is not
+    /// known: too many of them, or a draw whose framebuffer was set by a list that was not
+    /// followed.
     static bool TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u32 size,
                                 u32 readable, ListScanState& state, bool follow_draws,
-                                std::vector<CalledListCopy>& lists, std::vector<u8>& taken);
+                                std::vector<CalledListCopy>& lists, std::vector<u8>& taken,
+                                std::vector<std::pair<PAddr, u32>>& targets,
+                                bool& targets_unknown);
 
     /// Has the next ProcessCmdList read the lists it jumps to from these copies. Null: from
     /// the emulated memory.
@@ -657,6 +682,15 @@ public:
     RegsLcd regs_lcd{};
     Regs regs{};
     DirtyRegs dirty_regs{};
+    // The state hash is the same until a state register or shader changes; a run of
+    // draws with unchanged state can reuse it.  Epoch bumps on every write.
+    struct TwinStateCache {
+        u64 epoch{};
+        u64 value{};
+        bool valid{};
+    };
+    TwinStateCache twin_state_cache[3]{};
+    u64 twin_state_epoch{};
     GeometryShaderUnit gs_unit;
     ShaderSetup vs_setup;
     ShaderSetup gs_setup;

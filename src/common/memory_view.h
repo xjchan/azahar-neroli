@@ -43,6 +43,12 @@ public:
         return size;
     }
 
+    /// Makes `length` bytes at `pointer`, which lie in this memory, zeroes. Whole pages of
+    /// them are given back to the host rather than written, so that memory the emulated
+    /// system asks for and then leaves alone costs the host nothing. With `only_whole_pages`
+    /// what does not fill a page is left as it is.
+    void Zero(u8* pointer, std::size_t length, bool only_whole_pages = false) const;
+
     /// Whether the pointer lies in this memory
     [[nodiscard]] bool Contains(const u8* pointer) const {
         return base != nullptr && pointer >= base && pointer < base + size;

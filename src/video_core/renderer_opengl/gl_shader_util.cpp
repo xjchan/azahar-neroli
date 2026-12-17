@@ -3,10 +3,15 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
+#include <fmt/format.h>
 #include <glad/glad.h>
 #include "common/assert.h"
+#include "common/common_types.h"
 #include "common/logging/log.h"
 #include "video_core/renderer_opengl/gl_shader_util.h"
 #include "video_core/renderer_opengl/gl_vars.h"
@@ -16,8 +21,18 @@ namespace OpenGL {
 GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug_name) {
     std::string preamble;
     if (GLES) {
-        preamble = R"(#version 320 es
-
+        preamble = GLAD_GL_ES_VERSION_3_2 ? "#version 320 es\n" : R"(#version 310 es
+#extension GL_EXT_texture_buffer : enable
+#extension GL_OES_texture_buffer : enable
+#extension GL_EXT_gpu_shader5 : enable
+#extension GL_OES_gpu_shader5 : enable
+#extension GL_EXT_shader_io_blocks : enable
+#extension GL_OES_shader_io_blocks : enable
+#extension GL_OES_sample_variables : enable
+#extension GL_OES_shader_multisample_interpolation : enable
+#extension GL_OES_shader_image_atomic : enable
+)";
+        preamble += R"(
 #if defined(GL_ANDROID_extension_pack_es31a)
 #extension GL_ANDROID_extension_pack_es31a : enable
 #endif // defined(GL_ANDROID_extension_pack_es31a)
@@ -57,6 +72,16 @@ GLuint LoadShader(std::string_view source, GLenum type, const std::string& debug
     }
 
     glShaderSource(shader_id, static_cast<GLsizei>(src_arr.size()), src_arr.data(), lengths.data());
+    if (const char* dump_dir = std::getenv("AZAHAR_GL_DUMP_SHADERS")) {
+        // For measurements: the sources as they go to the driver, numbered in the order made
+        static std::atomic<u32> dumped{0};
+        const std::string path = fmt::format("{}/{:04}_{}.glsl", dump_dir, dumped++, debug_type);
+        if (std::FILE* file = std::fopen(path.c_str(), "wb")) {
+            std::fwrite(preamble.data(), 1, preamble.size(), file);
+            std::fwrite(source.data(), 1, source.size(), file);
+            std::fclose(file);
+        }
+    }
     LOG_DEBUG(Render_OpenGL, "Compiling {} shader {}...", debug_type, debug_name);
     glCompileShader(shader_id);
 

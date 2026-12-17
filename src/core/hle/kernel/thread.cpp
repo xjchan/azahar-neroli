@@ -547,6 +547,16 @@ void ThreadManager::Reschedule() {
         return;
     }
 
+    // A thread that goes on being the one to run does not need its whole context
+    // saved, queued and loaded again.  This is the common case on the arm11 kernel:
+    // a reschedule is asked for, the current thread is still the one to run.
+    if (next == cur) {
+        cpu->ClearExclusiveState();
+        cur->last_running_ticks = cpu->GetTimer().GetTicks();
+        kernel.timing.UnscheduleEvent(ThreadWakeupEventType, cur->thread_id);
+        return;
+    }
+
     SwitchContext(next);
 }
 

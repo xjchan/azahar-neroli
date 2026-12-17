@@ -2,6 +2,10 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <algorithm>
+#include <cstdlib>
+#include <dlfcn.h>
+#include <string_view>
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/rasterizer_cache/pixel_format.h"
@@ -16,6 +20,7 @@
 #include "video_core/host_shaders/format_reinterpreter/rgba4_to_rgb5a1_ms_frag.h"
 #include "video_core/host_shaders/full_screen_triangle_vert.h"
 #include "video_core/host_shaders/texture_filtering/bicubic_frag.h"
+#include "video_core/host_shaders/texture_filtering/box_downscale_rgba8_frag.h"
 #include "video_core/host_shaders/texture_filtering/mmpx_frag.h"
 #include "video_core/host_shaders/texture_filtering/refine_frag.h"
 #include "video_core/host_shaders/texture_filtering/scale_force_frag.h"
@@ -24,6 +29,9 @@
 #include "video_core/host_shaders/texture_filtering/y_gradient_frag.h"
 
 namespace OpenGL {
+
+using TextureViewFn = void (*)(GLuint, GLenum, GLuint, GLenum, GLuint, GLuint, GLuint, GLuint);
+static TextureViewFn g_texture_view_gles = nullptr;
 
 using Settings::TextureFilter;
 using VideoCore::SurfaceType;
@@ -80,14 +88,77 @@ BlitHelper::BlitHelper(const Driver& driver_)
         state.texture_units[i].sampler = i == 2 ? nearest_sampler.handle : linear_sampler.handle;
     }
     if (driver.IsOpenGLES()) {
-        LOG_INFO(Render_OpenGL,
-                 "Texture views are unsupported, reinterpretation will do intermediate copy");
-        temp_tex.Create();
-        use_texture_view = false;
+        // POC: OES/EXT_texture_view on GLES (glad has no entry point for it, so ask EGL).
+        // AZAHAR_NO_TEXVIEW=1 falls back to the intermediate copy.
+        g_texture_view_gles = nullptr;
+        GLint n = 0;
+        glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+        const char* fn_name = nullptr;
+        for (GLint i = 0; i < n; i++) {
+            const std::string_view e{reinterpret_cast<const char*>(glGetStringi(GL_EXTENSIONS, i))};
+            if (e == "GL_OES_texture_view") {
+                fn_name = "glTextureViewOES";
+                break;
+            }
+            if (e == "GL_EXT_texture_view") {
+                fn_name = "glTextureViewEXT";
+            }
+        }
+        if (fn_name && !std::getenv("AZAHAR_NO_TEXVIEW")) {
+            using GetProc = void* (*)(const char*);
+            if (auto get_proc =
+                    reinterpret_cast<GetProc>(dlsym(RTLD_DEFAULT, "eglGetProcAddress"))) {
+                g_texture_view_gles = reinterpret_cast<TextureViewFn>(get_proc(fn_name));
+            }
+        }
+        if (g_texture_view_gles) {
+            LOG_INFO(Render_OpenGL, "Using {} for reinterpretation", fn_name);
+        } else {
+            LOG_INFO(Render_OpenGL,
+                     "Texture views are unsupported, reinterpretation will do intermediate copy");
+            temp_tex.Create();
+            use_texture_view = false;
+        }
     }
 }
 
 BlitHelper::~BlitHelper() = default;
+
+bool BlitHelper::DownscaleRGBA8(Surface& source, Surface& dest, const VideoCore::TextureBlit& blit) {
+    const auto& guest = *blit.native_src_rect;
+    const auto& src = blit.src_rect;
+    const auto& dst = blit.dst_rect;
+    if (guest.GetWidth() != 2 * dst.GetWidth() || guest.GetHeight() != 2 * dst.GetHeight() ||
+        dst.right <= dst.left || dst.top <= dst.bottom || src.right <= src.left ||
+        src.top == src.bottom) {
+        return false;
+    }
+
+    if (!box_downscale_program.handle) {
+        box_downscale_program.SetDebugName("BoxDownscaleRGBA8");
+        box_downscale_program.Create(HostShaders::FULL_SCREEN_TRIANGLE_VERT,
+                                     HostShaders::BOX_DOWNSCALE_RGBA8_FRAG);
+        GLint linked{};
+        glGetProgramiv(box_downscale_program.handle, GL_LINK_STATUS, &linked);
+        box_downscale_linked = linked == GL_TRUE;
+    }
+    if (!box_downscale_linked) {
+        return false;
+    }
+
+    const auto previous = OpenGLState::GetCurState();
+    state.texture_units[0].texture_2d = source.Handle();
+    state.texture_units[0].target = GL_TEXTURE_2D;
+    const GLuint program = box_downscale_program.handle;
+    glProgramUniform4i(program, 2, src.left, std::min(src.top, src.bottom), src.GetWidth(),
+                       src.GetHeight());
+    glProgramUniform4i(program, 3, dst.left, dst.bottom, dst.GetWidth(), dst.GetHeight());
+    glProgramUniform1i(program, 4, blit.src_level);
+    glProgramUniform1i(program, 5, src.top < src.bottom);
+    Draw(box_downscale_program, dest.Handle(), draw_fbo.handle, blit.dst_level, dst);
+    previous.Apply();
+    return true;
+}
 
 bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
                                       const VideoCore::TextureCopy& copy) {
@@ -105,8 +176,9 @@ bool BlitHelper::ConvertDS24S8ToRGBA8(Surface& source, Surface& dest,
     if (use_texture_view) {
         temp_tex.Create();
         glActiveTexture(GL_TEXTURE1);
-        glTextureView(temp_tex.handle, textarget, source.Handle(multisample ? 3 : 1),
-                      GL_DEPTH24_STENCIL8, 0, 1, 0, 1);
+        (g_texture_view_gles ? g_texture_view_gles : glTextureView)(
+            temp_tex.handle, textarget, source.Handle(multisample ? 3 : 1), GL_DEPTH24_STENCIL8, 0,
+            1, 0, 1);
         if (!multisample) {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);

@@ -10,6 +10,7 @@ set(SHADER_FILES
     format_reinterpreter/vulkan_d24s8_to_rgba8.comp
     format_reinterpreter/vulkan_d24s8_to_rgba8_ms.comp
     format_reinterpreter/vulkan_relayout.comp
+    texture_filtering/box_downscale_rgba8.frag
     texture_filtering/bicubic.frag
     texture_filtering/refine.frag
     texture_filtering/scale_force.frag
@@ -19,6 +20,7 @@ set(SHADER_FILES
     texture_filtering/y_gradient.frag
     full_screen_triangle.vert
     opengl_present.frag
+    opengl_present_sgsr1.frag
     opengl_present.vert
     opengl_present_anaglyph.frag
     opengl_present_interlaced.frag

@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <cstring>
 // Copyright 2014-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
@@ -9,15 +11,20 @@
 #include "core/frontend/emu_window.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "core/memory.h"
+#include "video_core/gl_render_thread.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/renderer_opengl/gl_pass_stats.h"
+#include "video_core/renderer_opengl/gl_present_skip.h"
 #include "video_core/renderer_opengl/gl_state.h"
 #include "video_core/renderer_opengl/gl_texture_mailbox.h"
 #include "video_core/renderer_opengl/post_processing_opengl.h"
 #include "video_core/renderer_opengl/renderer_opengl.h"
+#include "video_core/renderer_opengl/gl_stream_buffer.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
 
 #include "video_core/host_shaders/opengl_present_anaglyph_frag.h"
 #include "video_core/host_shaders/opengl_present_frag.h"
+#include "video_core/host_shaders/opengl_present_sgsr1_frag.h"
 #include "video_core/host_shaders/opengl_present_interlaced_frag.h"
 #include "video_core/host_shaders/opengl_present_vert.h"
 
@@ -151,10 +158,262 @@ void RendererOpenGL::SwapBuffers() {
     }
 #endif
 
+    // Without the render thread the VBlank ends here (ComposeFrame does it otherwise)
+    OGLStreamBuffer::NoteFrame();
     system.perf_stats->EndSwap();
     EndFrame();
     prev_state.Apply();
     rasterizer.TickFrame();
+}
+
+bool RendererOpenGL::ComposesApart() const {
+    return VideoCore::GlRenderThread::Active();
+}
+
+void RendererOpenGL::ComposeFrame(u64 vblank) {
+    // Maintain the rasterizer's state as a priority
+    OpenGLState prev_state = OpenGLState::GetCurState();
+    state.Apply();
+
+    // PEEL_GL_SKIP_UNCHANGED_PRESENT: a shader or background colour change asked for is a
+    // change of the image (looked at before RenderScreenshot, which can take it up)
+    const bool skip_unchanged = PresentSkip::SkipUnchanged();
+    const bool settings_pending = skip_unchanged && (settings.shader_update_requested.load() ||
+                                                     settings.bg_color_update_requested.load());
+
+    PrepareRendertarget();
+    RenderScreenshot();
+
+    const Layout::FramebufferLayout layout = render_window.GetFramebufferLayout();
+    if (skip_unchanged) {
+        // The screens are the same surfaces as for the image composed last, none of them
+        // written to since (their modification ticks, unique to a surface then, see
+        // SurfaceBase), shown the same way, and that image is still kept (ready or shown):
+        // composing it again would make the same image. It is left as it is. Whatever else
+        // (a screen loaded from memory, a setting asked to change) is composed as before.
+        PresentSkip::counts.composes++;
+        ComposeKey key;
+        const bool keyed = !settings_pending && MakeComposeKey(layout, key);
+        bool same = false;
+        if (keyed && last_compose_key_valid &&
+            std::memcmp(&key, &last_compose_key, sizeof(key)) == 0) {
+            std::scoped_lock lock{thread_frame_mutex};
+            same = last_compose_index >= 0 && (last_compose_index == thread_frame_ready ||
+                                               last_compose_index == thread_frame_shown);
+        }
+        if (same) {
+            PresentSkip::counts.composes_skipped++;
+            PresentSkip::counts.compose_px_skipped += u64{layout.width} * layout.height;
+            // (The VBlank's other work goes to the GPU now, as after a composed image)
+            glFlush();
+            state.draw.draw_framebuffer = 0;
+            PassStats::EndFrame();
+            OGLStreamBuffer::NoteFrame();
+            EndGpuFrame();
+            prev_state.Apply();
+            rasterizer.TickFrame();
+            return;
+        }
+        last_compose_key_valid = keyed;
+        if (keyed) {
+            last_compose_key = key;
+        }
+    }
+    int index = 0;
+    {
+        std::scoped_lock lock{thread_frame_mutex};
+        while (index == thread_frame_ready || index == thread_frame_shown) {
+            index++;
+        }
+    }
+    if (skip_unchanged) {
+        last_compose_index = index;
+    }
+    ThreadFrame& frame = thread_frames[index];
+    if (frame.fence) {
+        glDeleteSync(frame.fence);
+        frame.fence = nullptr;
+    }
+    if (frame.width != layout.width || frame.height != layout.height || !frame.texture.handle) {
+        frame.texture.Release();
+        frame.texture.Create();
+        frame.texture.Allocate(GL_TEXTURE_2D, 1, GL_RGBA8, layout.width, layout.height);
+        frame.framebuffer.Create();
+        state.draw.draw_framebuffer = frame.framebuffer.handle;
+        state.Apply();
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               frame.texture.handle, 0);
+        frame.width = layout.width;
+        frame.height = layout.height;
+    }
+    state.draw.draw_framebuffer = frame.framebuffer.handle;
+    state.Apply();
+    PassStats::Note(PassStats::Pass::Compose, u64{layout.width} * layout.height);
+    // (All of it is drawn anew: said so, the host GPU need not fetch what the image held)
+    glClear(GL_COLOR_BUFFER_BIT);
+    DrawScreens(layout, false);
+    const GLsync fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    glFlush();
+    state.draw.draw_framebuffer = 0;
+    {
+        std::scoped_lock lock{thread_frame_mutex};
+        frame.fence = fence;
+        frame.serial = ++compose_serial;
+        thread_frame_ready = index;
+    }
+    PassStats::EndFrame();
+    OGLStreamBuffer::NoteFrame();
+
+    EndGpuFrame();
+    prev_state.Apply();
+    rasterizer.TickFrame();
+}
+
+void RendererOpenGL::PresentComposed() {
+    if (!VideoCore::GlRenderThread::Active()) {
+        return;
+    }
+    // The emulation thread, with the frontend's context: nothing of the renderer's own is
+    // used here but the image, and no state is kept track of (OpenGLState is the worker's)
+    {
+        std::scoped_lock lock{thread_frame_mutex};
+        if (thread_frame_ready >= 0) {
+            // AZAHAR_GL_RT_LATE_PRESENT=1: an image the host GPU has not finished is left for
+            // the next VBlank and the one before is shown once more, so that a frame that takes
+            // the GPU longer than a VBlank does not hold up the emulation as long as the GPU
+            // keeps up on the whole. Only once in a row: after that the image is waited for,
+            // or the GPU would fall ever further behind. (The fence is looked at with the lock
+            // held: the render thread deletes it only after it has made another image the
+            // ready one, which takes the lock.)
+            static const bool late_present = [] {
+                const char* asked = std::getenv("AZAHAR_GL_RT_LATE_PRESENT");
+                return asked && asked[0] == '1';
+            }();
+            const GLsync fence = thread_frames[thread_frame_ready].fence;
+            const bool leave = late_present && fence && thread_frame_shown >= 0 &&
+                               !thread_frame_left_last &&
+                               glClientWaitSync(fence, 0, 0) == GL_TIMEOUT_EXPIRED;
+            thread_frame_left_last = leave;
+            if (!leave) {
+                thread_frame_shown = std::exchange(thread_frame_ready, -1);
+            }
+        } else {
+            thread_frame_left_last = false;
+        }
+    }
+    // PEEL_GL_SKIP_UNCHANGED_PRESENT: the image to show is the one the frontend was handed
+    // last and shows (the same image, not composed into since: the render thread composes only
+    // into an image neither ready nor shown): the frontend is asked to show it once more
+    // instead of being handed a copy of it. Where it cannot, copied as before.
+    const bool skip_unchanged = PresentSkip::SkipUnchanged();
+    if (skip_unchanged && thread_frame_shown >= 0) {
+        PresentSkip::counts.presents++;
+        const ThreadFrame& frame = thread_frames[thread_frame_shown];
+        if (thread_frame_shown == presented_index && frame.serial == presented_serial) {
+            if (PresentSkip::hooks.repeat && PresentSkip::hooks.repeat()) {
+                PresentSkip::counts.presents_repeated++;
+                PresentSkip::counts.present_px_skipped += u64{frame.width} * frame.height;
+                return;
+            }
+            PresentSkip::counts.repeats_refused++;
+        }
+    }
+    // (Whether the frontend is to show what it is handed now, to know what it shows)
+    const bool will_show =
+        skip_unchanged && PresentSkip::hooks.will_show && PresentSkip::hooks.will_show();
+
+    render_window.SetupFramebuffer();
+    if (thread_frame_shown >= 0) {
+        const ThreadFrame& frame = thread_frames[thread_frame_shown];
+        if (frame.fence) {
+            // Copying from an image the host GPU is still drawing would wait all the same
+            glClientWaitSync(frame.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1'000'000'000);
+        }
+        if (!present_read_framebuffer) {
+            glGenFramebuffers(1, &present_read_framebuffer);
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, present_read_framebuffer);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                               frame.texture.handle, 0);
+        glDisable(GL_SCISSOR_TEST);
+        if (PresentSkip::NoPreload()) {
+            // PEEL_GL_NO_PRELOAD_FULL_OVERWRITE: the copy overwrites all the frontend shows of
+            // its framebuffer (frame.width x frame.height is the size handed to it); cleared
+            // first, all of it, so that a tiler does not load the old contents into its tiles.
+            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            glClear(GL_COLOR_BUFFER_BIT);
+            PresentSkip::counts.clears_present++;
+            PresentSkip::counts.clear_px += u64{frame.width} * frame.height;
+        }
+        glBlitFramebuffer(0, 0, frame.width, frame.height, 0, 0, frame.width, frame.height,
+                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    } else {
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    render_window.SwapBuffers();
+    if (skip_unchanged) {
+        if (will_show && thread_frame_shown >= 0) {
+            presented_index = thread_frame_shown;
+            presented_serial = thread_frames[thread_frame_shown].serial;
+        } else {
+            presented_index = -1;
+        }
+    }
+}
+
+bool RendererOpenGL::MakeComposeKey(const Layout::FramebufferLayout& layout,
+                                    ComposeKey& key) {
+    // (Compared byte for byte: padding zeroed, and a float that is not bit for bit the same
+    // counts as a change)
+    std::memset(&key, 0, sizeof(key));
+    for (std::size_t i = 0; i < screen_infos.size(); i++) {
+        const ScreenInfo& info = screen_infos[i];
+        if (info.display_tick == 0) {
+            return false; // loaded from memory (or a colour fill): taken as changed
+        }
+        ComposeKey::Screen& screen = key.screens[i];
+        screen.texture = info.display_texture;
+        screen.tick = info.display_tick;
+        screen.left = info.display_texcoords.left;
+        screen.top = info.display_texcoords.top;
+        screen.right = info.display_texcoords.right;
+        screen.bottom = info.display_texcoords.bottom;
+        screen.width = info.texture.width;
+        screen.height = info.texture.height;
+        screen.format = static_cast<u32>(info.texture.format);
+    }
+    const auto rect = [](u32* to, const Common::Rectangle<u32>& from) {
+        to[0] = from.left;
+        to[1] = from.top;
+        to[2] = from.right;
+        to[3] = from.bottom;
+    };
+    key.width = layout.width;
+    key.height = layout.height;
+    key.top_enabled = layout.top_screen_enabled;
+    key.bottom_enabled = layout.bottom_screen_enabled;
+    key.rotated = layout.is_rotated;
+    key.additional_enabled = layout.additional_screen_enabled;
+    key.additional_is_bottom = layout.additional_screen_is_bottom;
+    rect(key.top, layout.top_screen);
+    rect(key.bottom, layout.bottom_screen);
+    rect(key.additional, layout.additional_screen);
+    key.top_opacity = layout.top_opacity;
+    key.bottom_opacity = layout.bottom_opacity;
+    key.cardboard_top = static_cast<int>(layout.cardboard.top_screen_right_eye);
+    key.cardboard_bottom = static_cast<int>(layout.cardboard.bottom_screen_right_eye);
+    key.render_3d = static_cast<u32>(layout.render_3d_mode);
+    key.filter = static_cast<u32>(Settings::values.filter_mode.GetValue());
+    key.mono_eye = static_cast<u32>(Settings::values.mono_render_option.GetValue());
+    key.swap_screen = Settings::values.swap_screen.GetValue();
+    key.swap_eyes = Settings::values.swap_eyes_3d.GetValue();
+    key.upscaling_bottom = Settings::values.screen_upscaling_bottom.GetValue();
+    key.sharpness = static_cast<u32>(Settings::values.screen_upscaling_sharpness.GetValue());
+    key.scale = GetResolutionScaleFactor().Factor();
+    key.shader = shader.handle;
+    return true;
 }
 
 void RendererOpenGL::LimitFramesAheadOfGpu() {
@@ -310,6 +569,7 @@ void RendererOpenGL::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuff
         // Reset the screen info's display texture to its own permanent texture
         screen_info.display_texture = screen_info.texture.resource.handle;
         screen_info.display_texcoords = Common::Rectangle<f32>(0.f, 0.f, 1.f, 1.f);
+        screen_info.display_tick = 0; // (loaded anew: never the same)
 
         rasterizer.FlushRegion(framebuffer_addr, framebuffer.stride * framebuffer.height);
 
@@ -375,7 +635,9 @@ void RendererOpenGL::InitOpenGLObjects() {
     state.Apply();
 
     // Attach vertex data to VAO
-    glBufferData(GL_ARRAY_BUFFER, sizeof(ScreenRectVertex) * 4, nullptr, GL_STREAM_DRAW);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(ScreenRectVertex) * 4 * SCREEN_QUAD_SLOTS, nullptr,
+                 GL_DYNAMIC_DRAW);
+    screen_quad_valid.fill(false);
     glVertexAttribPointer(attrib_position, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenRectVertex),
                           (GLvoid*)offsetof(ScreenRectVertex, position));
     glVertexAttribPointer(attrib_tex_coord, 2, GL_FLOAT, GL_FALSE, sizeof(ScreenRectVertex),
@@ -428,7 +690,16 @@ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
         shader_data += HostShaders::OPENGL_PRESENT_INTERLACED_FRAG;
     } else {
         if (Settings::values.pp_shader_name.GetValue() == "None (builtin)") {
-            shader_data += HostShaders::OPENGL_PRESENT_FRAG;
+            const auto upscaling = Settings::values.screen_upscaling.GetValue();
+            if (upscaling == Settings::ScreenUpscaling::SGSR1 ||
+                upscaling == Settings::ScreenUpscaling::SGSR1Edge) {
+                if (upscaling == Settings::ScreenUpscaling::SGSR1Edge) {
+                    shader_data += "#define EDGE_DIRECTION\n";
+                }
+                shader_data += HostShaders::OPENGL_PRESENT_SGSR1_FRAG;
+            } else {
+                shader_data += HostShaders::OPENGL_PRESENT_FRAG;
+            }
         } else {
             std::string shader_text = OpenGL::GetPostProcessingShaderCode(
                 false, Settings::values.pp_shader_name.GetValue());
@@ -462,6 +733,9 @@ void RendererOpenGL::ReloadShader(Settings::StereoRenderOption render_3d) {
     uniform_i_resolution = glGetUniformLocation(shader.handle, "i_resolution");
     uniform_o_resolution = glGetUniformLocation(shader.handle, "o_resolution");
     uniform_layer = glGetUniformLocation(shader.handle, "layer");
+    uniform_sgsr_area = glGetUniformLocation(shader.handle, "screen_area");
+    uniform_sgsr_sharpness = glGetUniformLocation(shader.handle, "edge_sharpness");
+    uniform_sgsr_enabled = glGetUniformLocation(shader.handle, "sgsr_enabled");
     attrib_position = glGetAttribLocation(shader.handle, "vert_position");
     attrib_tex_coord = glGetAttribLocation(shader.handle, "vert_tex_coord");
 }
@@ -538,6 +812,19 @@ void RendererOpenGL::ConfigureFramebufferTexture(TextureInfo& texture,
  * Draws a single texture to the emulator window, rotating the texture to correct for the 3DS's LCD
  * rotation.
  */
+GLint RendererOpenGL::UploadScreenQuad(const void* vertices, std::size_t size) {
+    static_assert(sizeof(ScreenRectVertex) * 4 == sizeof(float) * 16);
+    ASSERT(size == sizeof(float) * 16);
+    const std::size_t slot = screen_quad_next++ % SCREEN_QUAD_SLOTS;
+    auto& cached = screen_quad_cache[slot];
+    if (!screen_quad_valid[slot] || std::memcmp(cached.data(), vertices, size) != 0) {
+        glBufferSubData(GL_ARRAY_BUFFER, slot * size, size, vertices);
+        std::memcpy(cached.data(), vertices, size);
+        screen_quad_valid[slot] = true;
+    }
+    return static_cast<GLint>(slot * 4);
+}
+
 void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, float y, float w,
                                       float h, Layout::DisplayOrientation orientation) {
     const auto& texcoords = screen_info.display_texcoords;
@@ -584,7 +871,19 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
     }
 
     const float scale_factor = GetResolutionScaleFactor().Factor();
-    const GLuint sampler = samplers[Settings::values.filter_mode.GetValue()].handle;
+    const bool sgsr = uniform_sgsr_enabled >= 0 &&
+                      (&screen_info != &screen_infos[2] ||
+                       Settings::values.screen_upscaling_bottom.GetValue());
+    const GLuint sampler = samplers[sgsr ? 1 : Settings::values.filter_mode.GetValue()].handle;
+    if (uniform_sgsr_enabled >= 0) {
+        glUniform1i(uniform_sgsr_enabled, sgsr);
+        glUniform1f(uniform_sgsr_sharpness,
+                    Settings::values.screen_upscaling_sharpness.GetValue() / 100.0f);
+        glUniform4f(uniform_sgsr_area, std::min(texcoords.top, texcoords.bottom),
+                    std::min(texcoords.left, texcoords.right),
+                    std::max(texcoords.top, texcoords.bottom),
+                    std::max(texcoords.left, texcoords.right));
+    }
     glUniform4f(uniform_i_resolution, static_cast<float>(screen_info.texture.width * scale_factor),
                 static_cast<float>(screen_info.texture.height * scale_factor),
                 1.0f / static_cast<float>(screen_info.texture.width * scale_factor),
@@ -594,8 +893,7 @@ void RendererOpenGL::DrawSingleScreen(const ScreenInfo& screen_info, float x, fl
     state.texture_units[0].sampler = sampler;
     state.Apply();
 
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDrawArrays(GL_TRIANGLE_STRIP, UploadScreenQuad(vertices.data(), sizeof(vertices)), 4);
 
     state.texture_units[0].texture_2d = 0;
     state.texture_units[0].sampler = 0;
@@ -667,8 +965,7 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
     state.texture_units[1].sampler = sampler;
     state.Apply();
 
-    glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices.data());
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDrawArrays(GL_TRIANGLE_STRIP, UploadScreenQuad(vertices.data(), sizeof(vertices)), 4);
 
     state.texture_units[0].texture_2d = 0;
     state.texture_units[1].texture_2d = 0;
@@ -681,6 +978,7 @@ void RendererOpenGL::DrawSingleScreenStereo(const ScreenInfo& screen_info_l,
  * Draws the emulated screens to the emulator window.
  */
 void RendererOpenGL::DrawScreens(const Layout::FramebufferLayout& layout, bool flipped) {
+    screen_quad_next = 0;
     if (settings.bg_color_update_requested.exchange(false)) {
         // Update background color before drawing
         glClearColor(Settings::values.bg_red.GetValue(), Settings::values.bg_green.GetValue(),

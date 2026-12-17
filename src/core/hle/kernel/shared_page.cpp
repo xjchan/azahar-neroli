@@ -2,7 +2,9 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <boost/serialization/base_object.hpp>
 #include <boost/serialization/binary_object.hpp>
@@ -35,6 +37,19 @@ static std::chrono::seconds GetInitTime(u64 override_init_time) {
     if (override_init_time != 0) {
         // Override the clock init time with the one in the movie
         return std::chrono::seconds(override_init_time);
+    }
+
+    // Process-local replay control: fix only the guest's initial RTC. Host wall,
+    // monotonic and condition-variable clocks remain unchanged. Benchmarks use save copies.
+    if (const char* requested = std::getenv("PEEL_TEST_RTC_EPOCH")) {
+        s64 epoch{};
+        const char* finish = requested + std::strlen(requested);
+        const auto [end, error] = std::from_chars(requested, finish, epoch);
+        if (error == std::errc{} && end == finish && epoch > 0) {
+            LOG_INFO(Kernel, "Test replay guest RTC epoch: {}", epoch);
+            return std::chrono::seconds(epoch);
+        }
+        LOG_WARNING(Kernel, "Ignoring invalid test replay RTC epoch");
     }
 
     switch (Settings::values.init_clock.GetValue()) {

@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <atomic>
 #include "common/microprofile.h"
 #include "video_core/renderer_opengl/gl_resource_manager.h"
 #include "video_core/renderer_opengl/gl_shader_util.h"
@@ -11,6 +12,10 @@ MICROPROFILE_DEFINE(OpenGL_ResourceCreation, "OpenGL", "Resource Creation", MP_R
 MICROPROFILE_DEFINE(OpenGL_ResourceDeletion, "OpenGL", "Resource Deletion", MP_RGB(128, 128, 192));
 
 namespace OpenGL {
+
+namespace {
+std::atomic<u32> program_deletions{0};
+} // Anonymous namespace
 
 void OGLRenderbuffer::Create() {
     if (handle != 0) {
@@ -148,8 +153,13 @@ void OGLProgram::Release() {
 
     MICROPROFILE_SCOPE(OpenGL_ResourceDeletion);
     glDeleteProgram(handle);
+    program_deletions.fetch_add(1, std::memory_order_relaxed);
     OpenGLState::GetCurState().ResetProgram(handle).Apply();
     handle = 0;
+}
+
+u32 OGLProgram::Deletions() {
+    return program_deletions.load(std::memory_order_relaxed);
 }
 
 void OGLPipeline::Create() {

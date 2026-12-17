@@ -7,6 +7,12 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <cstring>
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include "common/thread_worker.h"
+#endif
 #include <fmt/format.h>
 
 #include "common/common_paths.h"
@@ -17,6 +23,7 @@
 #include "common/settings.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_opengl/gl_shader_disk_cache.h"
+#include "video_core/pica/shader_setup.h"
 
 namespace OpenGL {
 
@@ -43,6 +50,19 @@ ShaderCacheVersionHash GetShaderCacheVersionHash() {
     return hash;
 }
 
+// A process can stop part way through appending a record. Keep all completed
+// entries and never append behind an unreadable tail.
+static bool TrimTail(FileUtil::IOFile& file, u64 offset) {
+    file.Clear();
+    if (file.Resize(offset) && file.Seek(offset, SEEK_SET)) {
+        LOG_WARNING(Render_OpenGL, "Recovered shader cache prefix of {} bytes", offset);
+        return true;
+    }
+    file.Close();
+    LOG_ERROR(Render_OpenGL, "Could not repair shader cache tail at {} bytes", offset);
+    return false;
+}
+
 ShaderDiskCacheRaw::ShaderDiskCacheRaw(u64 unique_identifier, ProgramType program_type,
                                        RawShaderConfig config, ProgramCode program_code)
     : unique_identifier{unique_identifier}, program_type{program_type}, config{config},
@@ -59,7 +79,8 @@ bool ShaderDiskCacheRaw::Load(FileUtil::IOFile& file) {
         return false;
     }
 
-    if (file.ReadArray(config.reg_array.data(), reg_array_len) != reg_array_len) {
+    if (reg_array_len > config.reg_array.size() ||
+        file.ReadArray(config.reg_array.data(), reg_array_len) != reg_array_len) {
         return false;
     }
 
@@ -67,6 +88,9 @@ bool ShaderDiskCacheRaw::Load(FileUtil::IOFile& file) {
     if (program_type == ProgramType::VS) {
         u64 code_len{};
         if (file.ReadBytes(&code_len, sizeof(u64)) != sizeof(u64)) {
+            return false;
+        }
+        if (code_len != Pica::MAX_PROGRAM_CODE_LENGTH + Pica::MAX_SWIZZLE_DATA_LENGTH) {
             return false;
         }
         program_code.resize(code_len);
@@ -105,8 +129,56 @@ bool ShaderDiskCacheRaw::Save(FileUtil::IOFile& file) const {
     return true;
 }
 
-ShaderDiskCache::ShaderDiskCache(u64 program_id, bool separable)
-    : separable{separable}, program_id{program_id}, transferable_file(AppendTransferableFile()),
+// Flush hands every complete record to the OS before the draw returns. On native
+// Linux also request a media sync; a slow SD card must not stall the GL thread.
+struct ShaderDiskCache::ProgramSync {
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+    Common::ThreadWorker worker{1, "GL cache sync"};
+    std::atomic_bool queued{};
+
+    ~ProgramSync() {
+        worker.WaitForRequests();
+    }
+
+    void Request(int fd) {
+        if (queued.exchange(true)) {
+            return;
+        }
+        const int copy = dup(fd);
+        if (copy < 0) {
+            queued = false;
+            LOG_ERROR(Render_OpenGL, "Could not schedule shader cache sync");
+            return;
+        }
+        worker.QueueWork([this, copy] {
+            // A write racing this sync must be able to request the next one.
+            queued = false;
+            if (fdatasync(copy) != 0) {
+                LOG_ERROR(Render_OpenGL, "Could not sync shader cache");
+            }
+            close(copy);
+        });
+    }
+#endif
+};
+
+ShaderDiskCache::~ShaderDiskCache() {
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+    program_sync.reset();
+    if (precompiled_file.IsOpen()) {
+        precompiled_file.Close();
+    }
+    if (directory_lock >= 0) {
+        close(directory_lock);
+    }
+#endif
+}
+
+ShaderDiskCache::ShaderDiskCache(u64 program_id, bool separable, const std::string& file_suffix)
+    : separable{separable}, program_id{program_id},
+      title_id{file_suffix.empty() ? std::string{}
+                                   : fmt::format("{:016X}{}", program_id, file_suffix)},
+      transferable_file(AppendTransferableFile()),
       // seperable shaders use the virtual precompile file, that already has a header.
       precompiled_file(AppendPrecompiledFile(!separable)) {}
 
@@ -118,18 +190,26 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
     }
     tried_to_load = true;
 
-    if (transferable_file.GetSize() == 0) {
+    if (!transferable_file.IsOpen() || transferable_file.GetSize() == 0) {
         LOG_INFO(Render_OpenGL, "No transferable shader cache found for game with title id={}",
                  GetTitleID());
         return std::nullopt;
     }
 
     u32 version{};
+    if (!transferable_file.Seek(0, SEEK_SET)) {
+        return std::nullopt;
+    }
     if (transferable_file.ReadBytes(&version, sizeof(version)) != sizeof(version)) {
         LOG_ERROR(Render_OpenGL,
                   "Failed to get transferable cache version for title id={} - removing",
                   GetTitleID());
-        InvalidateAll();
+        if (separable) {
+            InvalidateAll();
+        } else if (TrimTail(transferable_file, 0)) {
+            transferable_file.WriteObject(NativeVersion);
+            transferable_file.Flush();
+        }
         return std::nullopt;
     }
 
@@ -141,37 +221,24 @@ std::optional<std::vector<ShaderDiskCacheRaw>> ShaderDiskCache::LoadTransferable
     if (version > NativeVersion) {
         LOG_WARNING(Render_OpenGL, "Transferable shader cache was generated with a newer version "
                                    "of the emulator - skipping");
+        transferable_file.Close();
         return std::nullopt;
     }
 
     // Version is valid, load the shaders
     std::vector<ShaderDiskCacheRaw> raws;
-    while (transferable_file.Tell() < transferable_file.GetSize()) {
+    const u64 end = transferable_file.GetSize();
+    while (transferable_file.Tell() < end) {
+        const u64 start = transferable_file.Tell();
         TransferableEntryKind kind{};
-        if (transferable_file.ReadBytes(&kind, sizeof(u32)) != sizeof(u32)) {
-            LOG_ERROR(Render_OpenGL, "Failed to read transferable file - removing");
-            InvalidateAll();
-            return std::nullopt;
-        }
-
-        switch (kind) {
-        case TransferableEntryKind::Raw: {
-            ShaderDiskCacheRaw entry;
-            if (!entry.Load(transferable_file)) {
-                LOG_ERROR(Render_OpenGL, "Failed to load transferable raw entry - removing");
-                InvalidateAll();
-                return std::nullopt;
-            }
-            transferable.emplace(entry.GetUniqueIdentifier(), ShaderDiskCacheRaw{});
-            raws.push_back(std::move(entry));
+        ShaderDiskCacheRaw entry;
+        if (transferable_file.ReadBytes(&kind, sizeof(kind)) != sizeof(kind) || kind != TransferableEntryKind::Raw ||
+            !entry.Load(transferable_file)) {
+            TrimTail(transferable_file, start);
             break;
         }
-        default:
-            LOG_ERROR(Render_OpenGL, "Unknown transferable shader cache entry kind={} - removing",
-                      kind);
-            InvalidateAll();
-            return std::nullopt;
-        }
+        transferable.insert(entry.GetUniqueIdentifier());
+        raws.push_back(std::move(entry));
     }
 
     LOG_INFO(Render_OpenGL, "Found a transferable disk cache with {} entries", raws.size());
@@ -189,7 +256,7 @@ ShaderDiskCache::LoadPrecompiled(bool compressed) {
         return {};
     }
 
-    const auto result = LoadPrecompiledFile(precompiled_file, compressed);
+    auto result = LoadPrecompiledFile(precompiled_file, compressed);
     if (!result) {
         LOG_INFO(Render_OpenGL,
                  "Failed to load precompiled cache for game with title id={} - removing",
@@ -197,24 +264,29 @@ ShaderDiskCache::LoadPrecompiled(bool compressed) {
         InvalidatePrecompiled();
         return {};
     }
-    return *result;
+    return std::move(*result);
 }
 
 std::optional<std::pair<std::unordered_map<u64, ShaderDiskCacheDecompiled>, ShaderDumpsMap>>
 ShaderDiskCache::LoadPrecompiledFile(FileUtil::IOFile& file, bool compressed) {
     // Read compressed file from disk and decompress to virtual precompiled cache file
-    std::vector<u8> precompiled_file(file.GetSize());
-    file.ReadBytes(precompiled_file.data(), precompiled_file.size());
+    std::vector<u8> bytes(file.GetSize());
+    if (!file.Seek(0, SEEK_SET) ||
+        file.ReadBytes(bytes.data(), bytes.size()) != bytes.size()) {
+        LOG_ERROR(Render_OpenGL, "Could not read shader cache; preserving file");
+        file.Close();
+        return std::pair{std::unordered_map<u64, ShaderDiskCacheDecompiled>{}, ShaderDumpsMap{}};
+    }
     if (compressed) {
         const std::vector<u8> decompressed =
-            Common::Compression::DecompressDataZSTD(precompiled_file);
+            Common::Compression::DecompressDataZSTD(bytes);
         if (decompressed.empty()) {
             LOG_ERROR(Render_OpenGL, "Could not decompress precompiled shader cache.");
             return std::nullopt;
         }
         SaveArrayToPrecompiled(decompressed.data(), decompressed.size());
     } else {
-        SaveArrayToPrecompiled(precompiled_file.data(), precompiled_file.size());
+        decompressed_precompiled_cache = std::move(bytes);
     }
 
     decompressed_precompiled_cache_offset = 0;
@@ -230,70 +302,127 @@ ShaderDiskCache::LoadPrecompiledFile(FileUtil::IOFile& file, bool compressed) {
 
     std::unordered_map<u64, ShaderDiskCacheDecompiled> decompiled;
     ShaderDumpsMap dumps;
-    while (decompressed_precompiled_cache_offset < decompressed_precompiled_cache.size()) {
+    std::optional<u64> last_metadata;
+    bool metadata_first = false;
+    std::optional<std::tuple<std::size_t, u64, ShaderDiskCacheDump>> pending_dump;
+    const auto read_entry = [&]() {
+        const auto start = decompressed_precompiled_cache_offset;
         PrecompiledEntryKind kind{};
         if (!LoadObjectFromPrecompiled(kind)) {
-            return std::nullopt;
+            return false;
         }
 
         switch (kind) {
         case PrecompiledEntryKind::Decompiled: {
             u64 unique_identifier{};
             if (!LoadObjectFromPrecompiled(unique_identifier)) {
-                return std::nullopt;
+                return false;
             }
 
             auto entry = LoadDecompiledEntry();
             if (!entry) {
-                return std::nullopt;
+                return false;
             }
-            decompiled.insert({unique_identifier, std::move(*entry)});
+            // (The last one written for an identifier is the one that holds)
+            if (start == HASH_LENGTH) {
+                metadata_first = true;
+            }
+            last_metadata = unique_identifier;
+            pending_dump.reset();
+            decompiled.insert_or_assign(unique_identifier, std::move(*entry));
             break;
         }
         case PrecompiledEntryKind::Dump: {
             u64 unique_identifier;
             if (!LoadObjectFromPrecompiled(unique_identifier)) {
-                return std::nullopt;
+                return false;
             }
 
             ShaderDiskCacheDump dump;
             if (!LoadObjectFromPrecompiled(dump.binary_format)) {
-                return std::nullopt;
+                return false;
             }
 
             u32 binary_length{};
             if (!LoadObjectFromPrecompiled(binary_length)) {
-                return std::nullopt;
+                return false;
             }
 
+            if (binary_length >
+                decompressed_precompiled_cache.size() - decompressed_precompiled_cache_offset) {
+                return false;
+            }
             dump.binary.resize(binary_length);
             if (!LoadArrayFromPrecompiled(dump.binary.data(), dump.binary.size())) {
-                return std::nullopt;
+                return false;
             }
 
-            dumps.insert({unique_identifier, dump});
+            // The last one written: a binary the driver refused is made anew and added at the
+            // end of the file (SaveDumpBinaryToFile), and with the first one kept the same
+            // binaries were refused and made anew in every run
+            // Conventional writers append dump then metadata. Retain the preceding
+            // value until we know this append is complete. Older files may also
+            // contain records in metadata/dump order.
+            pending_dump.reset();
+            if (!compressed && !(metadata_first && last_metadata == unique_identifier)) {
+                pending_dump.emplace(start, unique_identifier, ShaderDiskCacheDump{});
+                if (auto old = dumps.find(unique_identifier); old != dumps.end()) {
+                    std::get<2>(*pending_dump) = std::move(old->second);
+                }
+            }
+            last_metadata.reset();
+            dumps.insert_or_assign(unique_identifier, std::move(dump));
             break;
         }
         default:
-            return std::nullopt;
+            return false;
         }
+        return true;
+    };
+    auto valid_end = decompressed_precompiled_cache_offset;
+    while (decompressed_precompiled_cache_offset < decompressed_precompiled_cache.size()) {
+        if (!read_entry()) {
+            if (compressed) {
+                return std::nullopt;
+            }
+            break;
+        }
+        valid_end = decompressed_precompiled_cache_offset;
+    }
+    if (pending_dump) {
+        auto& [start, id, previous] = *pending_dump;
+        valid_end = start;
+        if (previous.binary.empty()) {
+            dumps.erase(id);
+        } else {
+            dumps.insert_or_assign(id, std::move(previous));
+        }
+    }
+    if (!compressed && valid_end < decompressed_precompiled_cache.size()) {
+        TrimTail(file, valid_end);
     }
 
     LOG_INFO(Render_OpenGL,
              "Found a precompiled disk cache with {} decompiled entries and {} binary entries",
              decompiled.size(), dumps.size());
-    return {{decompiled, dumps}};
+    if (!compressed) {
+        // Only the file of separable shaders is written from this copy of it
+        std::vector<u8>{}.swap(decompressed_precompiled_cache);
+        decompressed_precompiled_cache_offset = 0;
+    }
+    return {{std::move(decompiled), std::move(dumps)}};
 }
 
 std::optional<ShaderDiskCacheDecompiled> ShaderDiskCache::LoadDecompiledEntry() {
 
-    bool sanitize_mul;
-    if (!LoadObjectFromPrecompiled(sanitize_mul)) {
+    u8 sanitize_mul;
+    if (!LoadObjectFromPrecompiled(sanitize_mul) || sanitize_mul > 1) {
         return std::nullopt;
     }
 
     u32 code_size{};
-    if (!LoadObjectFromPrecompiled(code_size)) {
+    if (!LoadObjectFromPrecompiled(code_size) ||
+        code_size > decompressed_precompiled_cache.size() - decompressed_precompiled_cache_offset) {
         return std::nullopt;
     }
 
@@ -368,14 +497,18 @@ void ShaderDiskCache::SaveRaw(const ShaderDiskCacheRaw& entry) {
         return;
     }
 
-    if (transferable_file.WriteObject(TransferableEntryKind::Raw) != 1 ||
-        !entry.Save(transferable_file)) {
-        LOG_ERROR(Render_OpenGL, "Failed to save raw transferable cache entry - removing");
-        InvalidateAll();
+    if (!transferable_file.IsOpen()) {
         return;
     }
-    transferable.insert({id, entry});
-    transferable_file.Flush();
+    const u64 start = transferable_file.GetSize();
+    if (!transferable_file.Seek(0, SEEK_END) ||
+        transferable_file.WriteObject(TransferableEntryKind::Raw) != 1 ||
+        !entry.Save(transferable_file) || !transferable_file.Flush()) {
+        LOG_ERROR(Render_OpenGL, "Failed to append raw transferable cache entry");
+        TrimTail(transferable_file, start);
+        return;
+    }
+    transferable.insert(id);
 }
 
 void ShaderDiskCache::SaveDecompiled(u64 unique_identifier, const std::string& code,
@@ -427,23 +560,36 @@ void ShaderDiskCache::SaveDumpToFile(u64 unique_identifier, GLuint program, bool
     GLenum binary_format{};
     std::vector<u8> binary(binary_length);
     glGetProgramBinary(program, binary_length, nullptr, &binary_format, binary.data());
+    SaveDumpBinaryToFile(unique_identifier, binary_format, binary, sanitize_mul);
+}
 
-    if (precompiled_file.WriteObject(static_cast<u32>(PrecompiledEntryKind::Dump)) != 1 ||
-        precompiled_file.WriteObject(unique_identifier) != 1 ||
-        precompiled_file.WriteObject(static_cast<u32>(binary_format)) != 1 ||
-        precompiled_file.WriteObject(static_cast<u32>(binary_length)) != 1 ||
-        precompiled_file.WriteArray(binary.data(), binary.size()) != binary.size()) {
-        LOG_ERROR(Render_OpenGL, "Failed to save binary program file in shader={:016x} - removing",
-                  unique_identifier);
-        InvalidatePrecompiled();
+void ShaderDiskCache::SaveDumpBinaryToFile(u64 unique_identifier, GLenum binary_format,
+                                           std::span<const u8> binary, bool sanitize_mul) {
+    if (!IsUsable() || !precompiled_file.IsOpen() || binary.empty()) {
         return;
     }
-
-    // SaveDecompiled is used only to store the accurate multiplication setting, a better way is to
-    // probably change the header in SaveDump
-    SaveDecompiledToFile(precompiled_file, unique_identifier, {}, sanitize_mul);
-
-    precompiled_file.Flush();
+    const u32 binary_length = static_cast<u32>(binary.size());
+    const u64 start = precompiled_file.GetSize();
+    if (!precompiled_file.Seek(0, SEEK_END) ||
+        precompiled_file.WriteObject(PrecompiledEntryKind::Dump) != 1 ||
+        precompiled_file.WriteObject(unique_identifier) != 1 ||
+        precompiled_file.WriteObject(static_cast<u32>(binary_format)) != 1 ||
+        precompiled_file.WriteObject(binary_length) != 1 ||
+        precompiled_file.WriteArray(binary.data(), binary.size()) != binary.size() ||
+        precompiled_file.WriteObject(PrecompiledEntryKind::Decompiled) != 1 ||
+        precompiled_file.WriteObject(unique_identifier) != 1 ||
+        precompiled_file.WriteObject(static_cast<u8>(sanitize_mul)) != 1 ||
+        precompiled_file.WriteObject(u32{0}) != 1 || !precompiled_file.Flush()) {
+        LOG_ERROR(Render_OpenGL, "Could not append program {:016x}", unique_identifier);
+        TrimTail(precompiled_file, start);
+        return;
+    }
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+    if (!program_sync) {
+        program_sync = std::make_unique<ProgramSync>();
+    }
+    program_sync->Request(precompiled_file.GetFd());
+#endif
 }
 
 bool ShaderDiskCache::IsUsable() const {
@@ -485,6 +631,16 @@ FileUtil::IOFile ShaderDiskCache::AppendPrecompiledFile(bool write_header) {
     if (!EnsureDirectories())
         return {};
 
+#if defined(__linux__) && !defined(HAVE_LIBRETRO_VFS)
+    // Lock the directory before opening its file. A concurrent compactor renames
+    // files, so an inode lock on the old .bin alone would not protect appends.
+    if (!separable && directory_lock < 0) {
+        directory_lock = open(GetPrecompiledShaderDir().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (directory_lock < 0 || flock(directory_lock, LOCK_SH) != 0) {
+            LOG_WARNING(Render_OpenGL, "Could not lock shader cache directory");
+        }
+    }
+#endif
     const auto precompiled_path{GetPrecompiledPath()};
     const bool existed = FileUtil::Exists(precompiled_path);
 

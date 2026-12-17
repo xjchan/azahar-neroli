@@ -68,6 +68,12 @@ public:
         return {res_scale, half_scale_x, half_scale_y};
     }
 
+    /// True when one host pixel is one guest pixel along both axes: no resolution scale and
+    /// no half scale. (A half scale target at 1x has a native res_scale but is not this.)
+    [[nodiscard]] bool IsUnscaled() const noexcept {
+        return res_scale.IsNative() && !half_scale_x && !half_scale_y;
+    }
+
     [[nodiscard]] u32 GetScaledWidth() const noexcept {
         return Scaling().X(width);
     }
