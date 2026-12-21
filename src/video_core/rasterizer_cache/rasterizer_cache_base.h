@@ -29,6 +29,7 @@ namespace Pica {
 struct RegsInternal;
 struct DisplayTransferConfig;
 struct MemoryFillConfig;
+struct FramebufferConfig;
 } // namespace Pica
 
 namespace Pica::Texture {
@@ -88,11 +89,20 @@ public:
     /// Notify the cache that a new frame has been queued
     void TickFrame();
 
+    /// Where the display's buffers of the two screens are told: the two entries of the emulated
+    /// GPU's framebuffer configuration, top screen first. What is copied into one of those is
+    /// that screen's picture (see ScreenCopy); the pictures drawn into a buffer are learnt from
+    /// the copies, so that the bottom screen's render targets can take a scale of their own.
+    void SetScreenBuffers(const Pica::FramebufferConfig* buffers) noexcept {
+        screen_buffers = buffers;
+    }
+
     /// Perform hardware accelerated texture copy according to the provided configuration
     bool AccelerateTextureCopy(const Pica::DisplayTransferConfig& config);
 
     /// Perform hardware accelerated display transfer according to the provided configuration
-    bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config);
+    bool AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config,
+                                   bool filter_tiled_downscales = false);
 
     /// Perform hardware accelerated memory fill according to the provided configuration
     bool AccelerateFill(const Pica::MemoryFillConfig& config);
@@ -129,9 +139,12 @@ public:
     /// Get the color and depth surfaces based on the framebuffer configuration. With
     /// depth_overwritten the draw this is for replaces depth and stencil in every pixel of its
     /// viewport, so the depth surface is made ready without what it held there being brought
-    /// (see ValidateSurface).
+    /// (see ValidateSurface). color_overwritten says the same of colour; where the screens have
+    /// scales of their own it keeps a screen's picture from being brought into the other
+    /// screen's image of the same buffer for a draw that overwrites it all anyway.
     FramebufferHelper<T> GetFramebufferSurfaces(bool using_color_fb, bool using_depth_fb,
-                                                bool depth_overwritten = false);
+                                                bool depth_overwritten = false,
+                                                bool color_overwritten = false);
 
     /// These parameters with the images the surfaces they name are in now
     FramebufferParams WithCurrentImages(FramebufferParams params) const;
@@ -153,6 +166,8 @@ public:
 
     /// Mark region as being invalidated by region_owner (nullptr if 3DS memory)
     void InvalidateRegion(PAddr addr, u32 size, SurfaceId region_owner = {});
+    /// InvalidateRegion without the memo (AZAHAR_GL_INVALIDATE_MEMO)
+    void InvalidateRegionWhole(PAddr addr, u32 size, SurfaceId region_owner);
 
     /// Like InvalidateRegion, for rows of row_size bytes that start every row_stride bytes. The
     /// bytes between the rows keep their validity and owner.
@@ -202,6 +217,9 @@ public:
         ForEachSurfaceInRegion(addr, size, [&any](SurfaceId, Surface&) { any = true; });
         return any;
     }
+
+    /// The same, for who does not see the cache's templates
+    [[nodiscard]] bool AnySurfaceIn(PAddr addr, u32 size);
 
 private:
     /// Iterate over all page indices in a range
@@ -268,6 +286,12 @@ private:
     /// Attempt to find a reinterpretable surface in the cache and use it to copy for validation
     bool ValidateByReinterpretation(Surface& surface, SurfaceParams params,
                                     const SurfaceInterval& interval);
+
+    u64 tile_copies{};
+    u64 tile_copy_bytes{};
+
+    /// Copy tile-aligned bytes between equal-pitch RGBA8 surfaces at one integer scale.
+    SurfaceInterval CopyDirtyTiles(SurfaceId dest_id, SurfaceInterval interval);
 
     /// Attempt to fill the interval from the surfaces that hold its newest contents with another
     /// layout, by converting on the host GPU
@@ -361,6 +385,46 @@ private:
     /// stand still.
     u64 surface_set_epoch{};
 
+    /// AZAHAR_GL_INVALIDATE_MEMO=1: counts every change of what InvalidateRegion looks at
+    /// besides the surfaces that come and go (surface_set_epoch) and what is valid of them
+    /// (SurfaceBase::validity_epoch): the dirty regions, the readable pages, the native
+    /// downscales, scales, write-backs and CPU invalidations. When in doubt, counted up.
+    u64 cache_mutation_epoch{};
+    /// For the log: how often each place counted it up
+    std::array<u32, 16> cache_bump_sites{};
+    void BumpCacheEpoch(u32 site) {
+        cache_mutation_epoch++;
+        cache_bump_sites[site]++;
+    }
+    /// What a draw's InvalidateRegion of its target found, for the next draw into the same:
+    /// while none of the counts has moved, doing it again for a stretch within the same does
+    /// nothing but count the owner's modification tick up (see InvalidateRegion)
+    struct InvalidateMemo {
+        bool valid{};
+        SurfaceId owner{};
+        PAddr addr{};
+        PAddr end{};
+        u64 cache_epoch{};
+        u64 set_epoch{};
+        u64 validity_epoch{};
+        u64 note_gen{};
+    };
+    std::array<InvalidateMemo, 4> invalidate_memos{};
+    u32 invalidate_memo_next{};
+    /// For the log: calls with an owner, and those the memo answered
+    u64 invalidate_memo_calls{};
+    u64 invalidate_memo_hits{};
+    /// AZAHAR_GL_INVALIDATE_MEMO_CHECK: answers of the memo that were wrong
+    u64 invalidate_memo_misses_found{};
+    /// Misses with a memo of the same owner, by what had moved: the cache count, the surface
+    /// set, what is valid, the memory's notes, or the stretch lies outside
+    std::array<u64, 5> invalidate_memo_miss_why{};
+    void ForgetInvalidateMemos() {
+        for (InvalidateMemo& memo : invalidate_memos) {
+            memo.valid = false;
+        }
+    }
+
     /// The textures looked up this frame, by where they are: most draws of a frame use
     /// textures a draw before them used, and the lookup was 2% to 3% of the emulation thread
     struct TextureLookup {
@@ -378,6 +442,8 @@ private:
     /// One bit a page of the emulated memory, by its physical address: readable, see NoteCpuRead
     std::vector<u64> readable_pages;
     u32 readable_count{};
+    /// Whether a depth target may use the one-frame-late readback path.
+    bool LateReadbacksDepthAllowed();
     /// A small render target and how the game reads it back, see NoteReadbackForGame
     struct LateReadback {
         PAddr addr{};
@@ -385,6 +451,8 @@ private:
         /// The frame it was last read back in for the game, and frames in a row it was
         u64 last_read_frame{};
         u32 streak{};
+        /// Whether this is a depth subrange rather than a whole colour target.
+        bool depth{};
         /// Given to the game late from here on
         bool late{};
         /// A copy is on its way: the tick it was recorded under, where it lands, what of
@@ -402,8 +470,83 @@ private:
     u32 made_new{};
     u32 made_new_waiting{};
     Common::ResolutionScale resolution_scale_factor;
+    /// The bottom screen's own resolution scale (RendererBase::GetBottomResolutionScaleFactor):
+    /// the same as resolution_scale_factor unless one is asked for.
+    Common::ResolutionScale bottom_scale_factor;
     u8 sample_count;
     FramebufferParams fb_params;
+
+    /// The display buffers the registers have named for each screen of late. A game shows a
+    /// screen from two or three buffers in turn and names one only as it is shown, a frame
+    /// after the picture was copied into it: at the time of the copy the registers hold the
+    /// buffers shown before it.
+    const Pica::FramebufferConfig* screen_buffers{};
+    struct ShownBuffer {
+        PAddr addr{};
+        u32 bytes{};
+        u32 screen{};
+        /// When (use_frame) the registers last named it (0: never)
+        u64 seen{};
+    };
+    /// A buffer counts as a screen's for so many frames after the registers last named it
+    static constexpr u64 SHOWN_BUFFER_FRAMES = 600;
+    std::array<ShownBuffer, 16> shown_buffers{};
+    void NoteScreenBuffers();
+    /// Which screen's display buffer `addr` lies in: 0 the top screen's, 1 the bottom
+    /// screen's, -1 none
+    int ScreenOfBuffer(PAddr addr);
+
+    /// The rows of a buffer that were copied into one screen's display buffer: the picture
+    /// drawn into those rows is that screen's. A game can draw both screens into one buffer,
+    /// each through its own viewport, so which screen a draw is for cannot go by the buffer
+    /// alone.
+    struct ScreenCopy {
+        /// The surface the rows were copied from, by its base address
+        PAddr addr{};
+        SurfaceInterval rows{};
+        /// The screen the buffer's picture had been copied to when these rows were drawn:
+        /// a game that draws both screens into one buffer does the top one's draws after the
+        /// bottom copy of the frame before, and the bottom one's after the top copy. Without
+        /// this a mark would be taken for either screen's rows on the frame after.
+        int after{-1};
+        int screen{-1};
+        /// When (use_frame) the copy last put the screen's picture there (0: never)
+        u64 frame{};
+    };
+    /// A mark holds for so many frames after the last copy that set it
+    static constexpr u64 SCREEN_COPY_FRAMES = 30;
+    std::array<ScreenCopy, 32> screen_copies{};
+    /// The screen each colour buffer's picture was last copied to, by the buffer's address
+    /// range
+    struct BufferOut {
+        PAddr addr{};
+        PAddr end{};
+        int screen{-1};
+        u64 frame{};
+    };
+    std::array<BufferOut, 16> buffer_outs{};
+    /// A picture was copied out of `source` (rows of the surface at `buffer_addr`, ending at
+    /// `buffer_end`) into a display buffer of `screen`
+    void NoteCopiedOut(PAddr buffer_addr, PAddr buffer_end, const SurfaceInterval& source,
+                       int screen);
+    /// Where a draw with the registers as they are now can write in its colour buffer: the
+    /// viewport, cut down by a scissor that keeps what is inside it. A game can draw into the
+    /// bottom screen's rows of a buffer through a viewport of the top screen's size and keep
+    /// the draw there by the scissor.
+    Common::Rectangle<s32> DrawnArea() const;
+    /// The scale a use of `target` in `area` is rendered at: the bottom screen's where the
+    /// rows are bottom-screen rows and not top-screen ones, else the top screen's.
+    Common::ResolutionScale ScaleOfTarget(const SurfaceParams& target,
+                                          const Common::Rectangle<u32>& area);
+    bool ScreensDiffer() const {
+        return bottom_scale_factor != resolution_scale_factor;
+    }
+    u64 use_frame{1};
+    /// For the log: targets rendered at each screen's scale since the last report
+    u64 top_uses{};
+    u64 bottom_uses{};
+    u64 bottom_copies{};
+    void ReportScreenUses();
 
     /// A render target that the guest has shrunk to half size with a display transfer
     struct DownscaledTarget {
@@ -418,6 +561,11 @@ private:
         bool shrunk_x;
         bool shrunk_xy;
         bool used_at_full_size;
+        // Drawn to with a depth buffer at least once: a 3D scene, not a post-processing pass
+        bool with_depth;
+        // The half scale last given to draws (for the log)
+        bool applied_x;
+        bool applied_y;
     };
     DownscaledTarget* FindDownscaledTarget(const SurfaceParams& params);
     /// Remembers how the source of a display transfer was scaled
@@ -425,9 +573,24 @@ private:
     /// Remembers that the contents of a surface were used in a way that shows them at full size
     void NoteFullSizeUse(const SurfaceParams& params);
     /// Gives a render target, and the depth buffer used with it, the reduced scale it can have
-    void ApplyDownscaledTargetScale(SurfaceParams& color_params, SurfaceParams& depth_params);
+    void ApplyDownscaledTargetScale(SurfaceParams& color_params, SurfaceParams& depth_params,
+                                    bool using_depth_fb);
 
     std::vector<DownscaledTarget> downscaled_targets;
+
+    // The texture can be taller than the transferred rows (3DS textures are padded to
+    // powers of two). Match the base, row pitch and format as well as the row count.
+    struct NativeDownscale {
+        PAddr addr;
+        PAddr end;
+        u32 width;
+        u32 rows;
+        PixelFormat format;
+        u64 frame;
+    };
+    std::vector<NativeDownscale> native_downscales;
+    void NoteNativeDownscale(const SurfaceParams& params);
+    bool IsNativeDownscale(const SurfaceParams& params) const;
 
     /// A colour buffer that a shadow map was rendered into
     struct ShadowMapTarget {

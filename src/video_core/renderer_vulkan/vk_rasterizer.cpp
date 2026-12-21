@@ -2,9 +2,18 @@
 // Licensed under GPLv3 or any later version
 // Refer to the LICENSE.txt file included.
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include "common/alignment.h"
 #include "common/data_cache.h"
+#include "common/hash.h"
 #include "common/hitch_tracker.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
@@ -17,6 +26,7 @@
 #include "core/memory.h"
 #include "video_core/frame_state_dump.h"
 #include "video_core/pica/pica_core.h"
+#include "video_core/rasterizer_cache/rasterizer_cache.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
@@ -31,6 +41,175 @@ namespace Vulkan {
 namespace {
 
 MICROPROFILE_DEFINE(Vulkan_VS, "Vulkan", "Vertex Shader Setup", MP_RGB(192, 128, 128));
+
+namespace {
+struct DrawAudit {
+    u64 draws{};
+    u64 site_hits{};
+    u64 index_hits{};
+    u64 scans{};
+    u64 invalid{};
+    u64 vs_fail{};
+    u64 gs_fail{};
+    u64 pipeline_fail{};
+    double lookup_ms{};
+    double scan_ms{};
+    double vertex_ms{};
+    double shader_ms{};
+    double draw_ms{};
+    double sync_ms{};
+    double surfaces_ms{};
+    double textures_ms{};
+    double uniforms_ms{};
+    u64 vertex_bytes{};
+};
+DrawAudit g_draw_audit;
+std::chrono::steady_clock::time_point g_draw_audit_last;
+
+struct DrawSnapshotJob {
+    Pica::RegsInternal regs;
+    PipelineInfo pipeline_info;
+    u64 expected_regs{};
+    u64 expected_pipeline{};
+    u64 copy_ns{};
+    u64 seq{};
+};
+std::atomic<u64> g_snapshot_jobs{};
+std::atomic<u64> g_snapshot_mismatches{};
+std::atomic<u64> g_snapshot_copy_ns{};
+std::atomic<u64> g_snapshot_hash_ns{};
+std::atomic<u64> g_snapshot_order_mismatches{};
+
+void ValidateSnapshot(const DrawSnapshotJob& job) {
+    const auto hash_start = std::chrono::steady_clock::now();
+    const u64 regs_hash = Common::ComputeHash64(&job.regs, sizeof(job.regs));
+    const u64 pipeline_hash =
+        Common::ComputeHash64(&job.pipeline_info.state, sizeof(job.pipeline_info.state));
+    const u64 hash_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - hash_start)
+                            .count();
+    const u64 jobs = ++g_snapshot_jobs;
+    g_snapshot_copy_ns += job.copy_ns;
+    g_snapshot_hash_ns += hash_ns;
+    if (regs_hash != job.expected_regs || pipeline_hash != job.expected_pipeline) {
+        ++g_snapshot_mismatches;
+        LOG_ERROR(Render_Vulkan,
+                  "Snapshot mismatch: regs {:016X}/{:016X}, pipeline {:016X}/{:016X}", regs_hash,
+                  job.expected_regs, pipeline_hash, job.expected_pipeline);
+    }
+    if (jobs % 1000 == 0) {
+        LOG_INFO(Render_Vulkan,
+                 "Snapshot audit 1000 draws: copy {:.3f} ms, hash {:.3f} ms, mismatches {}, "
+                 "order mismatches {}",
+                 static_cast<double>(g_snapshot_copy_ns.load()) / jobs / 1.e6,
+                 static_cast<double>(g_snapshot_hash_ns.load()) / jobs / 1.e6,
+                 g_snapshot_mismatches.load(), g_snapshot_order_mismatches.load());
+    }
+}
+
+class RenderQueue {
+public:
+    RenderQueue() : worker([this] { Run(); }) {}
+
+    ~RenderQueue() {
+        {
+            std::lock_guard lock{mutex};
+            stopping = true;
+        }
+        not_empty.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void Submit(DrawSnapshotJob&& job) {
+        std::unique_lock lock{mutex};
+        not_full.wait(lock, [this] { return queue.size() < CAPACITY; });
+        queue.push_back(std::move(job));
+        lock.unlock();
+        not_empty.notify_one();
+    }
+
+private:
+    static constexpr std::size_t CAPACITY = 64;
+
+    void Run() {
+        u64 expected_seq = 1;
+        for (;;) {
+            std::unique_lock lock{mutex};
+            not_empty.wait(lock, [this] { return stopping || !queue.empty(); });
+            if (stopping && queue.empty()) {
+                return;
+            }
+            auto job = std::move(queue.front());
+            queue.pop_front();
+            lock.unlock();
+            not_full.notify_one();
+            if (job.seq != expected_seq) {
+                ++g_snapshot_order_mismatches;
+            }
+            expected_seq = job.seq + 1;
+            ValidateSnapshot(job);
+        }
+    }
+
+    std::thread worker;
+    std::mutex mutex;
+    std::condition_variable not_empty;
+    std::condition_variable not_full;
+    std::deque<DrawSnapshotJob> queue;
+    bool stopping{false};
+};
+
+std::unique_ptr<RenderQueue> g_render_queue;
+u64 g_snapshot_seq{};
+
+void StartRenderQueue() {
+    if (std::getenv("NEROLI_RENDER_QUEUE")) {
+        g_render_queue = std::make_unique<RenderQueue>();
+    }
+}
+
+void StopRenderQueue() {
+    g_render_queue.reset();
+}
+const bool g_draw_audit_on = std::getenv("NEROLI_DRAW_AUDIT") != nullptr;
+
+double AuditMs(std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::milli>(b - a).count();
+}
+
+void MaybeLogDrawAudit() {
+    if (!g_draw_audit_on || g_draw_audit.draws == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (g_draw_audit_last.time_since_epoch().count() == 0) {
+        g_draw_audit_last = now;
+        return;
+    }
+    if (now - g_draw_audit_last < std::chrono::seconds(10)) return;
+    const double n = static_cast<double>(g_draw_audit.draws);
+    LOG_INFO(Render_Vulkan,
+             "Draw audit 10s: {} draws, site hit {:.1f}%, index hit {:.1f}%, scan {:.1f}%, "
+             "invalid {:.1f}%, vs fail {:.1f}%, gs fail {:.1f}%, pipeline fail {:.1f}%; "
+             "lookup {:.3f} ms, scan {:.3f}, vertex array {:.3f}, shaders {:.3f}, draw {:.3f} "
+             "ms a draw",
+             g_draw_audit.draws, 100.0 * g_draw_audit.site_hits / n,
+             100.0 * g_draw_audit.index_hits / n, 100.0 * g_draw_audit.scans / n,
+             100.0 * g_draw_audit.invalid / n, 100.0 * g_draw_audit.vs_fail / n,
+             100.0 * g_draw_audit.gs_fail / n, 100.0 * g_draw_audit.pipeline_fail / n,
+             g_draw_audit.lookup_ms / n, g_draw_audit.scan_ms / n,
+             g_draw_audit.vertex_ms / n, g_draw_audit.shader_ms / n,
+             g_draw_audit.draw_ms / n);
+    LOG_INFO(Render_Vulkan,
+             "Draw setup audit 10s: sync {:.3f} ms, surfaces {:.3f}, textures {:.3f}, "
+             "uniforms {:.3f} ms, vertex bytes {:.0f} a draw",
+             g_draw_audit.sync_ms / n, g_draw_audit.surfaces_ms / n,
+             g_draw_audit.textures_ms / n, g_draw_audit.uniforms_ms / n,
+             static_cast<double>(g_draw_audit.vertex_bytes) / n);
+    g_draw_audit = DrawAudit{};
+    g_draw_audit_last = now;
+}
+} // Anonymous namespace
 MICROPROFILE_DEFINE(Vulkan_GS, "Vulkan", "Geometry Shader Setup", MP_RGB(128, 192, 128));
 MICROPROFILE_DEFINE(Vulkan_Drawing, "Vulkan", "Drawing", MP_RGB(128, 128, 192));
 
@@ -115,6 +294,9 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
                  0},
       async_shaders{Settings::values.async_shader_compilation.GetValue()} {
 
+    // (Which screen a picture is for is told by the display buffer it is copied into)
+    res_cache.SetScreenBuffers(pica.regs.framebuffer_config);
+
     vertex_buffers.fill(stream_buffer.Handle());
     // What the cache writes back into the emulated memory may be vertex or index data that a
     // draw still on its way through the GPU reads there: a game can bring such data to where
@@ -187,9 +369,12 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.AddStorageImage(utility_set, 0, null_surface_storage_view);
     update_queue.AddImageSampler(utility_set, 1, 0, null_surface_view, null_sampler.Handle());
     update_queue.Flush();
+    StartRenderQueue();
 }
 
-RasterizerVulkan::~RasterizerVulkan() = default;
+RasterizerVulkan::~RasterizerVulkan() {
+    StopRenderQueue();
+}
 
 void RasterizerVulkan::TickFrame() {
     // The cache frees what the GPU is done with, going by how far its submissions got. That
@@ -592,6 +777,8 @@ bool RasterizerVulkan::SetupGeometryShader() {
 }
 
 bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
+    MaybeLogDrawAudit();
+    if (g_draw_audit_on) ++g_draw_audit.draws;
     if (regs.pipeline.use_gs != Pica::PipelineRegs::UseGS::No) {
         if (regs.pipeline.gs_config.mode != Pica::PipelineRegs::GSMode::Point) {
             return false;
@@ -611,7 +798,9 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
 
     // Vertex data setup might involve scheduler flushes so perform it
     // early to avoid invalidating our state in the middle of the draw.
+    const auto audit_t0 = std::chrono::steady_clock::now();
     LookUpDrawSite();
+    if (g_draw_audit_on && site_matches) ++g_draw_audit.site_hits;
 
     // The range of the indices is worked out by reading them all. A draw in a state seen
     // before, whose indices were read in place then and have not been written since (the
@@ -631,30 +820,49 @@ bool RasterizerVulkan::AccelerateDrawBatch(bool is_indexed) {
         }
     }
     if (scan) {
+        if (g_draw_audit_on) ++g_draw_audit.scans;
+        const auto audit_s0 = std::chrono::steady_clock::now();
         reading_draw_data = true;
         vertex_info = AnalyzeVertexArray(is_indexed, instance.GetMinVertexStrideAlignment());
         reading_draw_data = false;
+        if (g_draw_audit_on) g_draw_audit.scan_ms += AuditMs(audit_s0, std::chrono::steady_clock::now());
         if (site) {
-            site->has_index_range = false;
+            site->has_index_range = true;
+            site->index_generation = in_place_data.Generation();
             site->index_min = vertex_info.vs_input_index_min;
             site->index_max = vertex_info.vs_input_index_max;
         }
     }
+    if (!scan && g_draw_audit_on) ++g_draw_audit.index_hits;
+    if (g_draw_audit_on) g_draw_audit.lookup_ms += AuditMs(audit_t0, std::chrono::steady_clock::now());
     if (vertex_info.Invalid()) {
+        if (g_draw_audit_on) ++g_draw_audit.invalid;
         // Do not draw anything if the vertex array is invalid.
         site = nullptr;
         site_matches = false;
         return true;
     }
+    const auto audit_v0 = std::chrono::steady_clock::now();
     SetupVertexArray();
+    if (g_draw_audit_on) g_draw_audit.vertex_ms += AuditMs(audit_v0, std::chrono::steady_clock::now());
 
-    if (!SetupVertexShader() || !SetupGeometryShader()) {
+    const auto audit_sh0 = std::chrono::steady_clock::now();
+    const bool vs_ok = SetupVertexShader();
+    const bool gs_ok = vs_ok && SetupGeometryShader();
+    if (g_draw_audit_on) {
+        g_draw_audit.shader_ms += AuditMs(audit_sh0, std::chrono::steady_clock::now());
+        if (!vs_ok) ++g_draw_audit.vs_fail;
+        if (!gs_ok) ++g_draw_audit.gs_fail;
+    }
+    if (!vs_ok || !gs_ok) {
         site = nullptr;
         site_matches = false;
         return false;
     }
 
+    const auto audit_d0 = std::chrono::steady_clock::now();
     const bool drawn = Draw(true, is_indexed);
+    if (g_draw_audit_on) g_draw_audit.draw_ms += AuditMs(audit_d0, std::chrono::steady_clock::now());
     site = nullptr;
     site_matches = false;
     return drawn;
@@ -671,6 +879,7 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
     // be missed.
     const u32 vertices = regs.pipeline.num_vertices;
     if (!pipeline_cache.BindPipeline(pipeline_info, !async_shaders, vertices)) {
+        if (g_draw_audit_on) ++g_draw_audit.pipeline_fail;
         if (vertices > 6 || !SmallDrawMustShow(is_indexed)) {
             return true;
         }
@@ -686,10 +895,12 @@ bool RasterizerVulkan::AccelerateDrawBatchInternal(bool is_indexed) {
             return false;
         }
         if (!pipeline_cache.BindPipeline(pipeline_info, true, vertices)) {
+            if (g_draw_audit_on) ++g_draw_audit.pipeline_fail;
             return true;
         }
     }
 
+    if (g_draw_audit_on) g_draw_audit.vertex_bytes += vertex_info.vs_input_size;
     const DrawParams params = {
         .vertex_count = regs.pipeline.num_vertices,
         .vertex_offset = -static_cast<s32>(vertex_info.vs_input_index_min),
@@ -908,7 +1119,9 @@ void RasterizerVulkan::NoteDrawOverwrites(bool color, bool depth) {
 
 bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     MICROPROFILE_SCOPE(Vulkan_Drawing);
+    const auto audit_sync0 = std::chrono::steady_clock::now();
     SyncDrawState();
+    if (g_draw_audit_on) g_draw_audit.sync_ms += AuditMs(audit_sync0, std::chrono::steady_clock::now());
 
     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
     const bool has_stencil = regs.framebuffer.HasStencil();
@@ -967,8 +1180,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     const bool depth_overwritten =
         next_draw_overwrites_depth && write_depth_fb && !shadow_rendering &&
         (Common::TraceMarkers::Experiments3() & Common::TraceMarkers::LoadOverwrittenDepth) == 0;
-    auto fb_helper =
-        res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb, depth_overwritten);
+    const bool overwrites_color = next_draw_overwrites_color && write_color_fb && !shadow_rendering;
+    const auto audit_surf0 = std::chrono::steady_clock::now();
+    auto fb_helper = res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb,
+                                                      depth_overwritten, overwrites_color);
+    if (g_draw_audit_on) g_draw_audit.surfaces_ms += AuditMs(audit_surf0, std::chrono::steady_clock::now());
     fb_helper.SetWrittenAttachments(needs_color_fb, needs_depth_fb);
     const Framebuffer* framebuffer = fb_helper.Framebuffer();
     if (!framebuffer->Handle()) {
@@ -999,11 +1215,12 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     }
 
     // Sync and bind the texture surfaces
-    const bool overwrites_color = next_draw_overwrites_color && write_color_fb && !shadow_rendering;
     const bool overwrites_depth = next_draw_overwrites_depth && write_depth_fb && !shadow_rendering;
+    const auto audit_tex0 = std::chrono::steady_clock::now();
     SyncTextureUnits(framebuffer, draw_rect, overwrites_color);
     framebuffer = fb_helper.Refresh();
     SyncUtilityTextures(framebuffer);
+    if (g_draw_audit_on) g_draw_audit.textures_ms += AuditMs(audit_tex0, std::chrono::steady_clock::now());
 
     // Sync and bind the shader. With Z-buffering the viewport applies the PICA depth range, so
     // the shader does not write depth and the host GPU can reject hidden fragments early.
@@ -1044,9 +1261,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     pipeline_info.dynamic_info.depth_max = depth_range ? depth_range->max_depth : 1.f;
 
     // Sync the LUTs within the texture buffer
+    const auto audit_uni0 = std::chrono::steady_clock::now();
     SyncAndUploadLUTs();
     SyncAndUploadLUTsLF();
     UploadUniforms(accelerate);
+    if (g_draw_audit_on) g_draw_audit.uniforms_ms += AuditMs(audit_uni0, std::chrono::steady_clock::now());
 
     // Begin rendering
     CITRA_FRAME_DUMP("  vk draw rect {},{} {}x{}", draw_rect.left, draw_rect.bottom,
@@ -1136,6 +1355,31 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     }
 
     vertex_batch.clear();
+
+    // Stage 5 prototype: hand a copy of the draw state to the existing Vulkan
+    // recording thread and verify that the copy arrives unchanged.  This is not
+    // a draw submission path yet; it measures the snapshot handoff before any
+    // renderer state is moved out of this thread.
+    static const bool snapshot_on = std::getenv("NEROLI_DRAW_SNAPSHOT") != nullptr;
+    if (snapshot_on) {
+        const auto copy_start = std::chrono::steady_clock::now();
+        auto job = std::make_shared<DrawSnapshotJob>();
+        job->regs = regs;
+        job->pipeline_info = pipeline_info;
+        job->expected_regs = Common::ComputeHash64(&job->regs, sizeof(job->regs));
+        job->expected_pipeline =
+            Common::ComputeHash64(&job->pipeline_info.state, sizeof(job->pipeline_info.state));
+        job->copy_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now() - copy_start)
+                           .count();
+        job->seq = ++g_snapshot_seq;
+        if (g_render_queue) {
+            g_render_queue->Submit(std::move(*job));
+        } else {
+            scheduler.Record([job](vk::CommandBuffer) { ValidateSnapshot(*job); });
+        }
+    }
+
     CITRA_FRAME_DUMP_GPU_TIME_OF_DRAW(scheduler);
     return succeeded;
 }

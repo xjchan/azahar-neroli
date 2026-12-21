@@ -37,6 +37,7 @@ struct RendererSettings {
     // Renderer
     std::atomic_bool bg_color_update_requested{false};
     std::atomic_bool shader_update_requested{false};
+    std::atomic_bool resolution_update_requested{false};
 };
 
 class RendererBase : NonCopyable {
@@ -71,6 +72,11 @@ public:
     /// Returns the resolution scale factor relative to the native 3DS screen resolution: the
     /// one asked for, or a lower one while the GPU cannot keep up with it, see GovernResolution
     Common::ResolutionScale GetResolutionScaleFactor();
+
+    /// The scale the bottom screen is rendered at: one of its own where that is asked for,
+    /// else the top screen's (GetResolutionScaleFactor). What it applies to is found by the
+    /// rasterizer cache from the display buffers the game copies each screen into.
+    Common::ResolutionScale GetBottomResolutionScaleFactor();
 
     /// Returns the MSAA sample count
     u8 GetSampleCount() const;

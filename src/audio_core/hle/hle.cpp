@@ -3,6 +3,8 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/base_object.hpp>
@@ -678,6 +680,26 @@ void DspHle::Impl::AudioTickCallback(s64 cycles_late) {
             : 1.0;
     s64 adjusted_ticks = static_cast<s64>(audio_frame_ticks / time_scale - cycles_late);
     core_timing.ScheduleEvent(adjusted_ticks, tick_event);
+
+    // AZAHAR_AUDIO_DEBUG: report the audio rate the emulation actually produces.
+    if (std::getenv("AZAHAR_AUDIO_DEBUG")) {
+        static std::chrono::steady_clock::time_point t0{};
+        static u64 ticks = 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (t0 == std::chrono::steady_clock::time_point{}) t0 = now;
+        ticks++;
+        const double secs = std::chrono::duration<double>(now - t0).count();
+        if (secs >= 2.0) {
+            LOG_INFO(Audio,
+                     "diag: {:0.1f} audio frames/s, {:0.1f} samples/s, time_scale {:0.5f}, "
+                     "speed {:0.5f}, realtime {}",
+                     ticks / secs, ticks / secs * samples_per_frame, time_scale,
+                     Core::System::GetInstance().frame_limiter.GetEmulationSpeed(),
+                     Core::System::GetInstance().IsAudioRealtime());
+            t0 = now;
+            ticks = 0;
+        }
+    }
 }
 
 DspHle::DspHle(Core::System& system, Memory::MemorySystem& memory, Core::Timing& timing)

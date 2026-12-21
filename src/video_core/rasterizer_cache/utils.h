@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <optional>
 #include <span>
 #include "common/math_util.h"
 #include "common/vector_math.h"
@@ -52,6 +53,8 @@ struct TextureBlit {
     u32 dst_layer;
     Common::Rectangle<u32> src_rect;
     Common::Rectangle<u32> dst_rect;
+    /// Source texels in guest coordinates for a filtered tiled display transfer.
+    std::optional<Common::Rectangle<u32>> native_src_rect{};
 };
 
 /// A conversion between two surfaces that hold the same guest bytes with different layouts

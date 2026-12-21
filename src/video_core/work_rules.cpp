@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <fmt/format.h>
 #include "common/logging/log.h"
 #include "video_core/work_rules.h"
@@ -113,10 +114,13 @@ void WorkRules::EndFrame(const FrameFacts& facts) {
         clock_ns = least;
     }
 
-#ifdef CITRA_ENABLE_TRACE_MARKERS
     // What each rule left out and what asking it cost, the same way for all of them: this
     // is what coverage is checked by, game by game, after a rule was changed or added
-    if (frames - frames_reported < REPORT_FRAMES) {
+    bool log_report = frames - frames_reported >= REPORT_FRAMES;
+#ifndef CITRA_ENABLE_TRACE_MARKERS
+    log_report = log_report && std::getenv("NEROLI_WORK_RULES_LOG") != nullptr;
+#endif
+    if (!log_report) {
         return;
     }
     const double per = static_cast<double>(frames - frames_reported);
@@ -140,7 +144,6 @@ void WorkRules::EndFrame(const FrameFacts& facts) {
     frames_reported = frames;
     seen = Counts{};
     left_out = Counts{};
-#endif
 }
 
 std::string WorkRules::TakeLeftOutText(u32 vblanks) {

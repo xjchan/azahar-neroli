@@ -591,6 +591,11 @@ struct Values {
     /// 0 for one that goes by the size of the window; in steps of a quarter, see
     /// Common::ResolutionScale
     SwitchableSetting<float, true> resolution_factor{1.f, 0.f, 18.f, Keys::resolution_factor};
+    /// The bottom screen's own resolution scale, in steps of a quarter; 0 for the top screen's
+    /// (resolution_factor). See VideoCore::RendererBase::GetBottomResolutionScaleFactor. It is
+    /// applied to the render targets the rasterizer cache has learnt are the bottom screen's.
+    SwitchableSetting<float, true> bottom_resolution_factor{1.f, 0.f, 18.f,
+                                                            Keys::bottom_resolution_factor};
     SwitchableSetting<bool> dynamic_resolution{false, Keys::dynamic_resolution};
     SwitchableSetting<AntiAliasingMethod> antialiasing{AntiAliasingMethod::None, "antialiasing"};
     SwitchableSetting<bool> use_integer_scaling{false, Keys::use_integer_scaling};

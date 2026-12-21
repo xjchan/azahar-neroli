@@ -52,6 +52,15 @@ if (ENABLE_FREECAM)
     set(COMBINED "${COMBINED}ENABLE_FREECAM")
 endif()
 string(MD5 SHADER_CACHE_VERSION "${COMBINED}")
+# A change to these files that leaves the shaders and the cache files as they were must not
+# throw away what every title has gathered (minutes of stalls to compile it all again): such
+# a build is configured with -DSHADER_CACHE_VERSION_PIN=<the version before the change>.
+# (b82e1fb660199119d9179f90487cd2f9 is the build "rt4" of 2026-12-03; the reader of the OpenGL
+# disk cache keeping the last binary of an identifier, not the first, changed nothing of that.)
+if (DEFINED SHADER_CACHE_VERSION_PIN AND NOT "${SHADER_CACHE_VERSION_PIN}" STREQUAL "")
+    message(STATUS "Shader cache version ${SHADER_CACHE_VERSION} pinned to ${SHADER_CACHE_VERSION_PIN}")
+    set(SHADER_CACHE_VERSION "${SHADER_CACHE_VERSION_PIN}")
+endif()
 
 # The recompiler keeps the machine code it makes between runs (core/arm/dynarmic/jit_code_cache).
 # That code is only right for the recompiler that made it, so what is kept is tied to a hash

@@ -48,6 +48,45 @@ std::vector<u8> CompressDataZSTD(std::span<const u8> source, s32 compression_lev
     return compressed;
 }
 
+std::vector<u8> CompressDataZSTDParallel(std::span<const u8> source, s32 compression_level,
+                                         u32 workers) {
+    compression_level = std::clamp(compression_level, ZSTD_minCLevel(), ZSTD_maxCLevel());
+    const std::size_t bound = ZSTD_compressBound(source.size());
+    if (ZSTD_isError(bound)) {
+        return {};
+    }
+    // A save state compresses to about a tenth of its 300 MB; compressBound would be 300 MB of
+    // zeroed memory for nothing.  Start at a quarter and fall back to the bound if the data does
+    // not compress at all.
+    std::size_t capacity = std::min(bound, std::max<std::size_t>(8 << 20, source.size() / 4));
+    std::vector<u8> compressed(capacity);
+    const auto try_compress = [&]() -> std::size_t {
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        if (cctx == nullptr) {
+            return 0;
+        }
+        ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, compression_level);
+        if (workers > 1) {
+            // (Ignored by a library without multithreading: it then compresses on this thread.)
+            ZSTD_CCtx_setParameter(cctx, ZSTD_c_nbWorkers, static_cast<int>(workers));
+        }
+        const std::size_t size =
+            ZSTD_compress2(cctx, compressed.data(), compressed.size(), source.data(), source.size());
+        ZSTD_freeCCtx(cctx);
+        return ZSTD_isError(size) ? 0 : size;
+    };
+    std::size_t compressed_size = try_compress();
+    if (compressed_size == 0 && capacity != bound) {
+        compressed.resize(bound);
+        compressed_size = try_compress();
+    }
+    if (compressed_size == 0) {
+        return {};
+    }
+    compressed.resize(compressed_size);
+    return compressed;
+}
+
 std::vector<u8> CompressDataZSTDDefault(std::span<const u8> source) {
     return CompressDataZSTD(source, ZSTD_CLEVEL_DEFAULT);
 }

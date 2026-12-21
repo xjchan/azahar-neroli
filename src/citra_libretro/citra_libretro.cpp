@@ -34,6 +34,8 @@
 #include "citra_libretro/input/input_factory.h"
 
 #include "common/arch.h"
+#include "common/frame_trace.h"
+#include "common/hitch_tracker.h"
 #if CITRA_ARCH(x86_64)
 #include "common/x64/cpu_detect.h"
 #endif
@@ -43,6 +45,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
+#include "core/core_timing.h"
 #include "core/frontend/applets/default_applets.h"
 #include "core/frontend/image_interface.h"
 #include "core/hle/kernel/kernel.h"
@@ -63,6 +66,7 @@ public:
     std::unique_ptr<EmuWindow_LibRetro> emu_window;
     bool game_loaded = false;
     bool first_run_loop = true;
+    bool governing_video_clock = false;
     struct retro_hw_render_callback hw_render{};
 };
 
@@ -224,6 +228,7 @@ void retro_run() {
         return;
     }
 
+    Common::FrameTrace::BeginFrame();
     // Check to see if we actually have any config updates to process.
     if (LibRetro::HasUpdatedConfig()) {
         LibRetro::ParseCoreOptions();
@@ -285,6 +290,22 @@ void retro_run() {
         Core::System::GetInstance().RegisterCoreLoopThreadId();
     }
 
+    static const bool use_clock_governor = [] {
+        const char* value = std::getenv("AZAHAR_VIDEO_CLOCK_GOVERNOR");
+        return value && std::string_view{value} == "1";
+    }();
+    auto& system = Core::System::GetInstance();
+    const auto emulated = use_clock_governor ? system.CoreTiming().GetGlobalTimeUs()
+                                             : std::chrono::microseconds::zero();
+    const bool external_frame = use_clock_governor && system.frame_limiter.HasVideoStream(emulated) &&
+                                !LibRetro::IsFastForwarding();
+    if (external_frame) {
+        system.frame_limiter.BeginExternalFrame(emulated);
+    } else if (emu_instance->governing_video_clock) {
+        system.CoreTiming().RestoreRequestedProcessorClock();
+        LOG_INFO(Core_Timing, "Video clock governor released the requested clock");
+    }
+    emu_instance->governing_video_clock = external_frame;
     while (!emu_instance->emu_window->HasSubmittedFrame()) {
         auto result = Core::System::GetInstance().RunLoop();
 
@@ -314,6 +335,10 @@ void retro_run() {
             LibRetro::DisplayMessage(msg.c_str());
         }
     }
+    if (external_frame) {
+        system.frame_limiter.EndExternalFrame();
+    }
+    Common::FrameTrace::EndFrame();
 }
 
 static void setup_memory_maps() {
@@ -738,9 +763,9 @@ bool retro_unserialize(const void* data, size_t size) {
         return false;
     }
 
-    std::vector<u8> buffer(static_cast<const u8*>(data), static_cast<const u8*>(data) + size);
     try {
-        return system.LoadStateBuffer(std::move(buffer));
+        return system.LoadStateBuffer(
+            {static_cast<const u8*>(data), static_cast<std::size_t>(size)});
     } catch (const std::exception& e) {
         LOG_ERROR(Frontend, "Error loading state: {}", e.what());
         return false;
@@ -760,3 +785,10 @@ size_t retro_get_memory_size(unsigned id) {
 void retro_cheat_reset() {}
 
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {}
+
+
+extern "C" const char* neroli_hitch_summary() {
+    static std::string text;
+    text = Common::Hitches::OverlayText();
+    return text.c_str();
+}

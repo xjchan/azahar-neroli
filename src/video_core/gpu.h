@@ -5,7 +5,6 @@
 #pragma once
 
 #include <array>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <boost/serialization/access.hpp>
@@ -121,6 +120,11 @@ public:
     /// thread of the game waits for the decoder, and emulated time may run on while it works
     [[nodiscard]] bool CompletesEarly() const;
 
+    /// Whether commands go to the decoder's thread now: not while a movie is recorded or
+    /// played back.  Memory-page tracking consults this before it can use the
+    /// read-beside-GPU-writes shortcut.
+    [[nodiscard]] bool UsesDecoder() const;
+
     /// Updates GPU display framebuffer configuration using the specified parameters.
     void SetBufferSwap(u32 screen_id, const Service::GSP::FrameBufferInfo& info);
 
@@ -132,6 +136,11 @@ public:
 
     /// Writes the provided value to the GPU virtual address.
     void WriteReg(VAddr addr, u32 data);
+
+    /// Writes a run of consecutive registers, waiting for the GPU once instead of once a
+    /// register.  A trigger register still waits and is dispatched individually so ordering
+    /// stays what WriteReg gives it.
+    void WriteRegs(VAddr addr, const u32* data, std::size_t count);
 
     /// Returns a mutable reference to the renderer.
     [[nodiscard]] VideoCore::RendererBase& Renderer();
@@ -177,9 +186,6 @@ private:
     void DecoderLoop();
     void StopDecoder();
     void ReportDecoderWaits();
-    /// Whether commands go to the decoder's thread now: not while a movie is recorded or
-    /// played back
-    [[nodiscard]] bool UsesDecoder() const;
     /// Waits for the image of the VBlank before to have been composed
     void WaitForPresent();
     /// The buffer of the top screen a transfer or copy fills, or 0: for the pacing rule

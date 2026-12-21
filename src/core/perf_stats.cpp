@@ -297,6 +297,28 @@ void FrameLimiter::WaitOnce() {
     }
 }
 
+// Allow up to six VBlanks between converted images. A still image conversion
+// alone does not identify a stream. Use guest time so host stalls do not end playback.
+void FrameLimiter::NoteVideoConversion(microseconds time) {
+    if (time == previous_conversion) {
+        return;
+    }
+    consecutive_conversions = previous_conversion.count() >= 0 && time > previous_conversion &&
+                              time - previous_conversion <= 100ms;
+    previous_conversion = time;
+}
+
+bool FrameLimiter::HasVideoStream(microseconds time) const {
+    return consecutive_conversions && time >= previous_conversion && time - previous_conversion <= 100ms;
+}
+
+void FrameLimiter::BeginExternalFrame(microseconds emulated) {
+    externally_paced = true;
+    previous_system_time_us = emulated;
+    previous_walltime = Clock::now();
+    previous_cpu_time = ThreadCpuTime();
+}
+
 void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
     if (Common::TraceMarkers::Experiments() & Common::TraceMarkers::InjectHitches) [[unlikely]] {
         static u32 frames_since_hitch = 0;
@@ -333,6 +355,10 @@ void FrameLimiter::DoFrameLimiting(microseconds current_system_time_us) {
 
     if (Settings::GetFrameLimit() == 0) {
         MeasureSpeed(now, current_system_time_us, false, 0.0);
+        if (externally_paced) {
+            previous_system_time_us = current_system_time_us;
+            previous_walltime = now;
+        }
         return;
     }
 

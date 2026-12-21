@@ -5,6 +5,8 @@
 #include "common/memory_view.h"
 
 #if defined(__linux__) || defined(__ANDROID__)
+#include <cstdint>
+#include <cstring>
 #include <sys/mman.h>
 #include <unistd.h>
 #define CITRA_HAS_MEMORY_VIEWS 1
@@ -40,6 +42,26 @@ SharedBacking::SharedBacking(std::size_t size_) {
 SharedBacking::~SharedBacking() {
     if (base != nullptr) {
         munmap(base, size);
+    }
+}
+
+void SharedBacking::Zero(u8* pointer, std::size_t length, bool only_whole_pages) const {
+    const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(pointer);
+    const std::uintptr_t end = start + length;
+    const std::uintptr_t first_page =
+        (start + EMULATED_PAGE_SIZE - 1) & ~std::uintptr_t{EMULATED_PAGE_SIZE - 1};
+    const std::uintptr_t last_page = end & ~std::uintptr_t{EMULATED_PAGE_SIZE - 1};
+    // Small ones are not worth a call into the host, and are likely to be used right away
+    if (first_page >= last_page || last_page - first_page < 16 * EMULATED_PAGE_SIZE ||
+        madvise(reinterpret_cast<void*>(first_page), last_page - first_page, MADV_REMOVE) != 0) {
+        if (!only_whole_pages) {
+            std::memset(pointer, 0, length);
+        }
+        return;
+    }
+    if (!only_whole_pages) {
+        std::memset(pointer, 0, first_page - start);
+        std::memset(reinterpret_cast<void*>(last_page), 0, end - last_page);
     }
 }
 
@@ -120,6 +142,8 @@ void AddressSpaceView::Unmap(std::size_t offset, std::size_t length) {
 SharedBacking::SharedBacking(std::size_t) {}
 
 SharedBacking::~SharedBacking() = default;
+
+void SharedBacking::Zero(u8*, std::size_t, bool) const {}
 
 AddressSpaceView::AddressSpaceView(const SharedBacking& backing_, std::size_t, std::size_t,
                                    std::size_t)

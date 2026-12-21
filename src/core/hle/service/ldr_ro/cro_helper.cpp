@@ -2,6 +2,10 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
+#include <cstdlib>
+#include <vector>
+#include <utility>
 #include "common/alignment.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
@@ -48,6 +52,59 @@ const std::array<CROHelper::HeaderField, 4> CROHelper::FIX_BARRIERS{{
     Fix3Barrier,
 }};
 
+namespace {
+// The guest cannot execute between these relocation writes and the end of the HLE call.
+struct RelocationWrites {
+    VAddr begin{};
+    u64 end{};
+    bool touched_module{};
+    std::vector<VAddr> external;
+};
+thread_local RelocationWrites writes;
+const bool batch_relocations = [] {
+    const char* value = std::getenv("AZAHAR_CRO_BATCH_INVALIDATE");
+    return value && value[0] == '1';
+}();
+} // Anonymous namespace
+
+void CROHelper::BeginDeferInvalidation(VAddr begin, u32 size) {
+    if (batch_relocations) {
+        writes.begin = begin;
+        writes.end = u64{begin} + size;
+    }
+}
+
+bool CROHelper::EndDeferInvalidation() {
+    if (!writes.end) {
+        return false;
+    }
+    // Imports in other modules may have been patched too. Merge only overlapping or
+    // adjacent words, then invalidate these exact ranges even on an error exit.
+    auto& addresses = writes.external;
+    std::sort(addresses.begin(), addresses.end());
+    for (std::size_t i = 0; i < addresses.size();) {
+        const VAddr start = addresses[i++];
+        u64 end = u64{start} + sizeof(u32);
+        while (i < addresses.size() && addresses[i] <= end) {
+            end = u64{addresses[i++]} + sizeof(u32);
+        }
+        system.InvalidateCacheRange(start, end - start);
+    }
+    addresses.clear();
+    writes.end = 0;
+    return std::exchange(writes.touched_module, false);
+}
+
+void CROHelper::InvalidateRelocated(VAddr target_address) {
+    if (!writes.end) {
+        system.InvalidateCacheRange(target_address, sizeof(u32));
+    } else if (target_address >= writes.begin && u64{target_address} + sizeof(u32) <= writes.end) {
+        writes.touched_module = true;
+    } else {
+        writes.external.push_back(target_address);
+    }
+}
+
 VAddr CROHelper::SegmentTagToAddress(SegmentTag segment_tag) const {
     u32 segment_num = GetField(SegmentNum);
 
@@ -72,11 +129,11 @@ Result CROHelper::ApplyRelocation(VAddr target_address, RelocationType relocatio
     case RelocationType::AbsoluteAddress:
     case RelocationType::AbsoluteAddress2:
         system.Memory().Write32(target_address, symbol_address + addend);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        InvalidateRelocated(target_address);
         break;
     case RelocationType::RelativeAddress:
         system.Memory().Write32(target_address, symbol_address + addend - target_future_address);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        InvalidateRelocated(target_address);
         break;
     case RelocationType::ThumbBranch:
     case RelocationType::ArmBranch:
@@ -99,7 +156,7 @@ Result CROHelper::ClearRelocation(VAddr target_address, RelocationType relocatio
     case RelocationType::AbsoluteAddress2:
     case RelocationType::RelativeAddress:
         system.Memory().Write32(target_address, 0);
-        system.InvalidateCacheRange(target_address, sizeof(u32));
+        InvalidateRelocated(target_address);
         break;
     case RelocationType::ThumbBranch:
     case RelocationType::ArmBranch:

@@ -168,6 +168,7 @@ void GSP_GPU::ClientDisconnected(std::shared_ptr<Kernel::ServerSession> server_s
  */
 static Result WriteHWRegs(u32 base_address, u32 size_in_bytes, std::span<const u8> data,
                           VideoCore::GPU& gpu) {
+    CITRA_HITCH_SCOPE(GspHle);
     // This magic number is verified to be done by the gsp module
     const u32 max_size_in_bytes = 0x80;
 
@@ -188,16 +189,10 @@ static Result WriteHWRegs(u32 base_address, u32 size_in_bytes, std::span<const u
         return ResultRegsMisaligned;
     }
 
-    std::size_t offset = 0;
-    while (size_in_bytes > 0) {
-        u32 value;
-        std::memcpy(&value, &data[offset], sizeof(u32));
-        gpu.WriteReg(REGS_BEGIN + base_address, value);
-
-        size_in_bytes -= 4;
-        offset += 4;
-        base_address += 4;
-    }
+    std::array<u32, 0x80 / sizeof(u32)> values{};
+    const u32 count = size_in_bytes / sizeof(u32);
+    std::memcpy(values.data(), data.data(), size_in_bytes);
+    gpu.WriteRegs(REGS_BEGIN + base_address, values.data(), count);
 
     return ResultSuccess;
 }
@@ -214,6 +209,7 @@ static Result WriteHWRegs(u32 base_address, u32 size_in_bytes, std::span<const u
  */
 static Result WriteHWRegsWithMask(u32 base_address, u32 size_in_bytes, std::span<const u8> data,
                                   std::span<const u8> masks, VideoCore::GPU& gpu) {
+    CITRA_HITCH_SCOPE(GspHle);
     // This magic number is verified to be done by the gsp module
     const u32 max_size_in_bytes = 0x80;
 
@@ -343,6 +339,7 @@ void GSP_GPU::WriteHWRegsWithMask(Kernel::HLERequestContext& ctx) {
 }
 
 void GSP_GPU::WriteHWRegRepeat(Kernel::HLERequestContext& ctx) {
+    CITRA_HITCH_SCOPE(GspHle);
     IPC::RequestParser rp(ctx);
     const u32 reg_addr = rp.Pop<u32>();
     // Real HW ignores this.
@@ -834,6 +831,7 @@ void GSP_GPU::SetLcdForceBlack(Kernel::HLERequestContext& ctx) {
 }
 
 void GSP_GPU::TriggerCmdReqQueue(Kernel::HLERequestContext& ctx) {
+    CITRA_HITCH_SCOPE(GspHle);
     IPC::RequestParser rp(ctx);
 
     if (thread_id_with_rights == std::numeric_limits<u32>::max()) {

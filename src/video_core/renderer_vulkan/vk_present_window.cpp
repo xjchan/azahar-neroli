@@ -423,6 +423,9 @@ void PresentWindow::UpdateDisplay() {
 }
 
 void PresentWindow::Present(Frame* frame, u64 vblank) {
+    const auto layout = GetFramebufferLayout();
+    frame->width = layout.width;
+    frame->height = layout.height;
     const auto now = std::chrono::steady_clock::now();
     frame->game_frame = Common::Hitches::CurrentGameFrame();
     frame->submitted = now;

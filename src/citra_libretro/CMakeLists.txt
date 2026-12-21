@@ -27,6 +27,7 @@ endif()
 add_library(citra_libretro SHARED
         citra_libretro.cpp
         citra_libretro.h
+        neroli_cia.cpp
         $<TARGET_OBJECTS:citra_libretro_common>)
 
 set_target_properties(citra_libretro PROPERTIES OUTPUT_NAME "azahar_libretro")
@@ -64,6 +65,7 @@ endif()
 
 set_target_properties(citra_libretro PROPERTIES PREFIX "")
 target_compile_definitions(citra_libretro PRIVATE HAVE_LIBRETRO)
+
 
 if(ANDROID)
   target_compile_definitions(citra_common PRIVATE HAVE_LIBRETRO_VFS)

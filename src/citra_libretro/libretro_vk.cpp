@@ -174,8 +174,22 @@ bool CreateVulkanDevice(struct retro_vulkan_context* context, VkInstance instanc
     VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
     if (has_custom_border_color) {
-        custom_border_color_features.customBorderColors = VK_TRUE;
-        custom_border_color_features.customBorderColorWithoutFormat = VK_TRUE;
+        // Only ask for what the device has (PanVK lacks customBorderColorWithoutFormat, and
+        // asking for it fails vkCreateDevice with VK_ERROR_FEATURE_NOT_PRESENT)
+        VkPhysicalDeviceCustomBorderColorFeaturesEXT supported{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        query.pNext = &supported;
+        auto vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)get_instance_proc_addr(
+            instance, "vkGetPhysicalDeviceFeatures2");
+        if (vkGetPhysicalDeviceFeatures2) {
+            vkGetPhysicalDeviceFeatures2(gpu, &query);
+        } else {
+            supported.customBorderColors = VK_TRUE;
+        }
+        custom_border_color_features.customBorderColors = supported.customBorderColors;
+        custom_border_color_features.customBorderColorWithoutFormat =
+            supported.customBorderColorWithoutFormat;
         custom_border_color_features.pNext = enabled_features.pNext;
         enabled_features.pNext = &custom_border_color_features;
     }

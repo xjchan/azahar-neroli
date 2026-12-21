@@ -61,6 +61,12 @@ static constexpr const char* use_shader_jit = citra_setting(BaseKeys::use_shader
 static constexpr const char* shaders_accurate_mul = citra_setting(BaseKeys::shaders_accurate_mul);
 static constexpr const char* use_disk_shader_cache = citra_setting(BaseKeys::use_disk_shader_cache);
 static constexpr const char* resolution_factor = citra_setting(BaseKeys::resolution_factor);
+static constexpr const char* bottom_resolution_factor =
+    citra_setting(BaseKeys::bottom_resolution_factor);
+static constexpr const char* screen_upscaling = "citra_screen_upscaling";
+static constexpr const char* output_resolution_factor = "citra_output_resolution_factor";
+static constexpr const char* screen_upscaling_sharpness = "citra_screen_upscaling_sharpness";
+static constexpr const char* screen_upscaling_bottom = "citra_screen_upscaling_bottom";
 static constexpr const char* texture_filter = citra_setting(BaseKeys::texture_filter);
 static constexpr const char* texture_sampling = citra_setting(BaseKeys::texture_sampling);
 static constexpr const char* custom_textures = citra_setting(BaseKeys::custom_textures);
@@ -377,6 +383,37 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
         config::enabled
     },
     {
+        config::graphics::screen_upscaling,
+        "Screen Upscaling (Restart)", "Screen Upscaling",
+        "SGSR 1 upscales the completed picture. With Auto output, it presents at least 2x "
+        "without changing Internal Resolution. It cannot recreate native 2x rendering detail.",
+        nullptr, config::category::graphics,
+        {{"off", "Off"}, {"sgsr1", "SGSR 1"}, {"sgsr1_edge", "SGSR 1 with edge direction"}, {nullptr, nullptr}},
+        "off"
+    },
+    {
+        config::graphics::output_resolution_factor,
+        "Output Resolution (Restart)", "Output Resolution",
+        "Auto follows Internal Resolution, or at least 2x with SGSR. Explicit 2x can also "
+        "compare ordinary filtering at the same output size. Never lowers Internal Resolution.",
+        nullptr, config::category::graphics,
+        {{"auto", "Auto"}, {"2", "2x output"}, {nullptr, nullptr}}, "auto"
+    },
+    {
+        config::graphics::screen_upscaling_sharpness,
+        "SGSR Sharpness (Restart)", "SGSR Sharpness",
+        "Sharpening strength for SGSR 1. Lower values reduce edge emphasis.",
+        nullptr, config::category::graphics,
+        {{"50", "50%"}, {"100", "100%"}, {"150", "150%"}, {"200", "200%"}, {nullptr, nullptr}}, "100"
+    },
+    {
+        config::graphics::screen_upscaling_bottom,
+        "SGSR Bottom Screen (Restart)", "SGSR Bottom Screen",
+        "Also apply SGSR to the bottom screen. Off preserves its normal filtering and saves GPU work.",
+        nullptr, config::category::graphics,
+        {{"disabled", "Off"}, {"enabled", "On"}, {nullptr, nullptr}}, "disabled"
+    },
+    {
         config::graphics::resolution_factor,
         "Internal Resolution",
         "Internal Resolution",
@@ -454,6 +491,23 @@ static constexpr retro_core_option_v2_definition option_definitions[] = {
             { "17.5", "17.5x (7000x4200)" },
             { "17.75", "17.75x (7100x4260)" },
             { "18", "18x (7200x4320)" },
+            { nullptr, nullptr }
+        },
+        "1"
+    },
+    {
+        config::graphics::bottom_resolution_factor,
+        "Bottom Screen Resolution",
+        "Bottom Screen Resolution",
+        "Render the bottom screen at a resolution of its own, separately from the top screen. "
+        "A lower one saves GPU time where the bottom screen shows mostly 2D UI. Vulkan only.",
+        nullptr,
+        config::category::graphics,
+        {
+            { "1", "1x (Native 320x240)" },
+            { "1.5", "1.5x (480x360)" },
+            { "2", "2x (640x480)" },
+            { "3", "3x (960x720)" },
             { nullptr, nullptr }
         },
         "1"
@@ -1057,6 +1111,19 @@ static void ParseGraphicsOptions(void) {
 
     auto resolution = LibRetro::FetchVariable(config::graphics::resolution_factor, "1");
     Settings::values.resolution_factor = std::stof(resolution);
+    auto bottom_resolution =
+        LibRetro::FetchVariable(config::graphics::bottom_resolution_factor, "1");
+    Settings::values.bottom_resolution_factor = std::stof(bottom_resolution);
+    const auto upscale = LibRetro::FetchVariable(config::graphics::screen_upscaling, "off");
+    Settings::values.screen_upscaling =
+        upscale == "sgsr1" ? Settings::ScreenUpscaling::SGSR1 :
+        upscale == "sgsr1_edge" ? Settings::ScreenUpscaling::SGSR1Edge :
+                                  Settings::ScreenUpscaling::Filter;
+    const auto sharpness = LibRetro::FetchVariable(config::graphics::screen_upscaling_sharpness, "100");
+    Settings::values.screen_upscaling_sharpness =
+        sharpness == "50" ? 50u : sharpness == "150" ? 150u : sharpness == "200" ? 200u : 100u;
+    Settings::values.screen_upscaling_bottom =
+        LibRetro::FetchVariable(config::graphics::screen_upscaling_bottom, config::disabled) == config::enabled;
 
     Settings::values.texture_filter =
         GetTextureFilter(LibRetro::FetchVariable(config::graphics::texture_filter, "none"));
@@ -1209,8 +1276,12 @@ static void ParseInputOptions(void) {
 }
 
 void ParseCoreOptions(void) {
-    // Override default values that aren't user-selectable and aren't correct for the core
+    // Override default values that aren't user-selectable and aren't correct for the core.
+    // The frontend keeps the audio queue itself; the core must generate sound on the video
+    // clock, not real time, or a 0.28% speed difference makes the sound drift behind a
+    // cutscene over minutes (the 3DS VBlank is 59.831 Hz, the panel is 60 Hz).
     Settings::values.enable_audio_stretching = false;
+    Settings::values.enable_realtime_audio = false;
     Settings::values.frame_limit = 0;
 #if defined(USING_GLES)
     Settings::values.use_gles = true;

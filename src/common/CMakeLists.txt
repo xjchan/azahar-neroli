@@ -42,6 +42,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     data_cache.h
     diagnostics.cpp
     diagnostics.h
+    frame_trace.cpp
+    frame_trace.h
     hitch_tracker.cpp
     hitch_tracker.h
     literals.h

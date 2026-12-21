@@ -5,6 +5,7 @@
 #ifdef ENABLE_OPENGL
 #include <glad/glad.h>
 #endif
+#include <algorithm>
 #include <libretro.h>
 
 #include "audio_core/audio_types.h"
@@ -240,6 +241,12 @@ LayoutGeometry ComputeLayoutGeometry() {
     bool emulated_pointer = true;
 
     float scaling = Settings::values.resolution_factor.GetValue();
+    const auto output = LibRetro::FetchVariable("citra_output_resolution_factor", "auto");
+    const auto upscale = Settings::values.screen_upscaling.GetValue();
+    if (output == "2" || upscale == Settings::ScreenUpscaling::SGSR1 ||
+        upscale == Settings::ScreenUpscaling::SGSR1Edge) {
+        scaling = std::max(scaling, 2.0f);
+    }
     bool swapped = Settings::values.swap_screen.GetValue();
 
     switch (Settings::values.layout_option.GetValue()) {

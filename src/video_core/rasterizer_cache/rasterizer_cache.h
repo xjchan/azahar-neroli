@@ -4,10 +4,14 @@
 
 #pragma once
 
+#include <bit>
+#include <chrono>
+#include <cstdlib>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
 #include "common/alignment.h"
+#include "common/frame_trace.h"
 #include "common/hitch_tracker.h"
 #include "common/logging/log.h"
 #include "common/microprofile.h"
@@ -43,12 +47,33 @@ inline bool HasSameSize(const Common::Rectangle<u32>& a, const Common::Rectangle
     return a.GetWidth() == b.GetWidth() && a.GetHeight() == b.GetHeight();
 }
 
+/// AZAHAR_GL_INVALIDATE_MEMO=1: a draw into what the draw before drew into, with nothing
+/// changed in between, skips InvalidateRegion's searches (see InvalidateRegion). Off: as before.
+inline bool InvalidateMemoOn() {
+    static const bool on = [] {
+        const char* env = std::getenv("AZAHAR_GL_INVALIDATE_MEMO");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return on;
+}
+
+/// AZAHAR_GL_INVALIDATE_MEMO_CHECK=1 (with the memo on): a call the memo would answer is done
+/// in full all the same, and whatever it changes that the memo would have skipped is logged
+inline bool InvalidateMemoCheck() {
+    static const bool on = [] {
+        const char* env = std::getenv("AZAHAR_GL_INVALIDATE_MEMO_CHECK");
+        return env && env[0] == '1' && env[1] == '\0';
+    }();
+    return on;
+}
+
 template <class T>
 RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
                                     CustomTexManager& custom_tex_manager_, Runtime& runtime_,
                                     Pica::RegsInternal& regs_, RendererBase& renderer_)
     : memory{memory_}, custom_tex_manager{custom_tex_manager_}, runtime{runtime_}, regs{regs_},
       renderer{renderer_}, resolution_scale_factor{renderer.GetResolutionScaleFactor()},
+      bottom_scale_factor{renderer.GetBottomResolutionScaleFactor()},
       sample_count{renderer.GetSampleCount()}, filter{Settings::values.texture_filter.GetValue()},
       dump_textures{Settings::values.dump_textures.GetValue()},
       use_custom_textures{Settings::values.custom_textures.GetValue()} {
@@ -108,6 +133,10 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
 
 template <class T>
 RasterizerCache<T>::~RasterizerCache() {
+    if (tile_copies) {
+        LOG_INFO(HW_GPU, "GPU tile copies: {} regions, {} guest bytes",
+                 tile_copies, tile_copy_bytes);
+    }
     ClearAll(false);
 }
 
@@ -117,6 +146,16 @@ void RasterizerCache<T>::TickFrame() {
     // still being loaded is looked at again
     surface_set_epoch++;
     late_frame++;
+    use_frame++;
+    NoteScreenBuffers();
+    if (ScreensDiffer() && late_frame % 300 == 0) {
+        ReportScreenUses();
+    }
+    if (std::erase_if(native_downscales, [this](const NativeDownscale& target) {
+            return late_frame - target.frame > 1;
+        })) {
+        last_target.valid = false;
+    }
     ServeLateReadbacks();
     custom_tex_manager.TickFrame();
     RunGarbageCollector();
@@ -131,6 +170,30 @@ void RasterizerCache<T>::TickFrame() {
         taken_over = taken_over_early = made_new = made_new_waiting = 0;
     }
 #endif
+    if (InvalidateMemoOn() && late_frame % 60 == 0) {
+        LOG_INFO(HW_GPU,
+                 "Invalidate memo in 60 VBlanks: {} of {} target invalidations ({}%); misses "
+                 "with a memo: cache {} set {} valid {} notes {} outside {}{}",
+                 invalidate_memo_hits, invalidate_memo_calls,
+                 invalidate_memo_calls ? invalidate_memo_hits * 100 / invalidate_memo_calls : 0,
+                 invalidate_memo_miss_why[0], invalidate_memo_miss_why[1],
+                 invalidate_memo_miss_why[2], invalidate_memo_miss_why[3],
+                 invalidate_memo_miss_why[4],
+                 InvalidateMemoCheck()
+                     ? fmt::format(", check: {} would have changed something so far",
+                                   invalidate_memo_misses_found)
+                     : std::string{});
+        invalidate_memo_hits = invalidate_memo_calls = 0;
+        invalidate_memo_miss_why = {};
+        std::string sites;
+        for (std::size_t i = 0; i < cache_bump_sites.size(); i++) {
+            if (cache_bump_sites[i]) {
+                sites += fmt::format(" {}:{}", i, cache_bump_sites[i]);
+            }
+        }
+        LOG_INFO(HW_GPU, "Invalidate memo: cache counted up at (place:times){}", sites);
+        cache_bump_sites = {};
+    }
 
     const auto new_filter = Settings::values.texture_filter.GetValue();
     if (filter != new_filter) [[unlikely]] {
@@ -139,14 +202,17 @@ void RasterizerCache<T>::TickFrame() {
     }
 
     const Common::ResolutionScale scale_factor = renderer.GetResolutionScaleFactor();
+    const Common::ResolutionScale bottom_factor = renderer.GetBottomResolutionScaleFactor();
     const u32 samples = renderer.GetSampleCount();
-    const bool resolution_scale_changed = resolution_scale_factor != scale_factor;
+    const bool resolution_scale_changed =
+        resolution_scale_factor != scale_factor || bottom_scale_factor != bottom_factor;
     const bool sample_count_changed = sample_count != samples;
     const bool use_custom_texture_changed =
         Settings::values.custom_textures.GetValue() != use_custom_textures;
 
     if (resolution_scale_changed || use_custom_texture_changed || sample_count_changed) {
         resolution_scale_factor = scale_factor;
+        bottom_scale_factor = bottom_factor;
         sample_count = renderer.GetSampleCount();
         use_custom_textures = Settings::values.custom_textures.GetValue();
         if (use_custom_textures) {
@@ -154,6 +220,211 @@ void RasterizerCache<T>::TickFrame() {
         }
         UnregisterAll();
     }
+}
+
+template <class T>
+void RasterizerCache<T>::NoteScreenBuffers() {
+    if (screen_buffers == nullptr) {
+        return;
+    }
+    for (u32 screen = 0; screen < 2; screen++) {
+        const Pica::FramebufferConfig& buffers = screen_buffers[screen];
+        const u32 bytes = buffers.stride * buffers.height.Value();
+        if (bytes == 0) {
+            continue;
+        }
+        const std::array<PAddr, 4> named = {
+            static_cast<PAddr>(buffers.address_left1),
+            static_cast<PAddr>(buffers.address_left2),
+            screen == 0 ? static_cast<PAddr>(buffers.address_right1) : PAddr{0},
+            screen == 0 ? static_cast<PAddr>(buffers.address_right2) : PAddr{0},
+        };
+        for (const PAddr addr : named) {
+            if (addr == 0) {
+                continue;
+            }
+            auto found = std::ranges::find(shown_buffers, addr, &ShownBuffer::addr);
+            if (found == shown_buffers.end()) {
+                found = std::ranges::min_element(shown_buffers, {}, &ShownBuffer::seen);
+            }
+            *found = ShownBuffer{
+                .addr = addr,
+                .bytes = bytes,
+                .screen = screen,
+                .seen = use_frame,
+            };
+        }
+    }
+}
+
+template <class T>
+int RasterizerCache<T>::ScreenOfBuffer(PAddr addr) {
+    // (A buffer swap may have named another since the VBlank)
+    NoteScreenBuffers();
+    const ShownBuffer* found = nullptr;
+    for (const ShownBuffer& buffer : shown_buffers) {
+        if (buffer.seen == 0 || use_frame - buffer.seen > SHOWN_BUFFER_FRAMES ||
+            addr < buffer.addr || addr >= buffer.addr + buffer.bytes) {
+            continue;
+        }
+        // (Memory that was one screen's and is the other's now: the one named last)
+        if (found == nullptr || buffer.seen > found->seen) {
+            found = &buffer;
+        }
+    }
+    return found != nullptr ? static_cast<int>(found->screen) : -1;
+}
+
+template <class T>
+void RasterizerCache<T>::NoteCopiedOut(PAddr buffer_addr, PAddr buffer_end,
+                                       const SurfaceInterval& source, int screen) {
+    if (screen < 0 || boost::icl::is_empty(source)) {
+        return;
+    }
+    if (screen == 1) {
+        bottom_copies++;
+    }
+    // The screen the buffer's picture had been copied to when these rows were drawn: a game
+    // that draws both screens into one buffer draws the top one's rows after the bottom copy of
+    // the frame before, and the bottom one's after the top copy.
+    const BufferOut* containing = nullptr;
+    for (const BufferOut& out : buffer_outs) {
+        if (out.frame == 0 || buffer_addr < out.addr || buffer_addr >= out.end) {
+            continue;
+        }
+        if (containing == nullptr || out.frame > containing->frame) {
+            containing = &out;
+        }
+    }
+    const int after = containing != nullptr ? containing->screen : -1;
+    ScreenCopy* found = nullptr;
+    for (ScreenCopy& copy : screen_copies) {
+        if (copy.addr == buffer_addr && copy.after == after && copy.screen == screen &&
+            copy.rows == source) {
+            found = &copy;
+            break;
+        }
+    }
+    if (found == nullptr) {
+        found = std::ranges::min_element(screen_copies, {}, &ScreenCopy::frame);
+    }
+    *found = ScreenCopy{
+        .addr = buffer_addr,
+        .rows = source,
+        .after = after,
+        .screen = screen,
+        .frame = use_frame,
+    };
+    auto out = std::ranges::find(buffer_outs, buffer_addr, &BufferOut::addr);
+    if (out == buffer_outs.end()) {
+        out = std::ranges::min_element(buffer_outs, {}, &BufferOut::frame);
+    }
+    *out = BufferOut{
+        .addr = buffer_addr,
+        .end = std::max(buffer_end, source.upper()),
+        .screen = screen,
+        .frame = use_frame,
+    };
+    static const bool debug = std::getenv("AZAHAR_BOTTOM_DEBUG") != nullptr;
+    if (debug) {
+        LOG_INFO(HW_GPU, "screen copy: {:08X} rows {:08X}-{:08X} -> {} screen (after {})",
+                 buffer_addr, source.lower(), source.upper(), screen == 1 ? "bottom" : "top",
+                 after);
+    }
+}
+
+template <class T>
+Common::Rectangle<s32> RasterizerCache<T>::DrawnArea() const {
+    const Common::Rectangle<s32> viewport = regs.rasterizer.GetViewportRect();
+    const auto& scissor = regs.rasterizer.scissor_test;
+    if (scissor.mode != Pica::RasterizerRegs::ScissorMode::Include) {
+        return viewport;
+    }
+    const Common::Rectangle<s32> area = {
+        std::max<s32>(viewport.left, static_cast<s32>(scissor.x1.Value())),
+        std::min<s32>(viewport.top, static_cast<s32>(scissor.y2.Value()) + 1),
+        std::min<s32>(viewport.right, static_cast<s32>(scissor.x2.Value()) + 1),
+        std::max<s32>(viewport.bottom, static_cast<s32>(scissor.y1.Value())),
+    };
+    // (A scissor apart from the viewport lets nothing through: such a draw is taken by its
+    // viewport, as before)
+    return area.right > area.left && area.top > area.bottom ? area : viewport;
+}
+
+template <class T>
+Common::ResolutionScale RasterizerCache<T>::ScaleOfTarget(const SurfaceParams& target,
+                                                          const Common::Rectangle<u32>& area) {
+    if (!ScreensDiffer()) {
+        return resolution_scale_factor;
+    }
+    // A buffer the display is showing is that screen's, drawn into directly
+    const int direct = ScreenOfBuffer(target.addr);
+    if (direct == 1) {
+        bottom_uses++;
+        return bottom_scale_factor;
+    }
+    if (direct == 0) {
+        top_uses++;
+        return resolution_scale_factor;
+    }
+    // Otherwise what was copied out of the buffer's rows tells which screen this draw is for
+    const SurfaceInterval use_rows = target.GetSubRectInterval(area);
+    if (boost::icl::is_empty(use_rows)) {
+        top_uses++;
+        return resolution_scale_factor;
+    }
+    // What the buffer's picture was last copied to: a game that draws both screens into one
+    // buffer draws each one's rows after the other screen's copy, so this tells the two apart
+    // even though the same rows are copied to both screens a frame apart. (The copy's surface
+    // can be larger than the draw's target; the smallest buffer that holds the target is
+    // its own.)
+    const BufferOut* buffer = nullptr;
+    for (const BufferOut& out : buffer_outs) {
+        if (out.frame == 0 || target.addr < out.addr || target.addr >= out.end) {
+            continue;
+        }
+        if (buffer == nullptr || (out.end - out.addr) < (buffer->end - buffer->addr)) {
+            buffer = &out;
+        }
+    }
+    const int after = buffer != nullptr ? buffer->screen : -1;
+    const PAddr buffer_addr = buffer != nullptr ? buffer->addr : PAddr{0};
+    const u64 read = boost::icl::length(use_rows);
+    bool bottom = false;
+    bool top = false;
+    for (const ScreenCopy& copy : screen_copies) {
+        if (copy.addr != buffer_addr || copy.after != after || copy.frame == 0 ||
+            use_frame - copy.frame > SCREEN_COPY_FRAMES) {
+            continue;
+        }
+        const u64 inside = boost::icl::length(copy.rows & use_rows);
+        // (Nearly all of it: what the viewport takes up is counted in whole tiles of eight
+        // rows)
+        if (inside == 0 || inside * 10 < read * 9) {
+            continue;
+        }
+        if (copy.screen == 1) {
+            bottom = true;
+        } else {
+            top = true;
+        }
+    }
+    if (bottom && !top) {
+        bottom_uses++;
+        return bottom_scale_factor;
+    }
+    top_uses++;
+    return resolution_scale_factor;
+}
+
+template <class T>
+void RasterizerCache<T>::ReportScreenUses() {
+    LOG_INFO(HW_GPU,
+             "Screens in 300 VBlanks: top {}x, bottom {}x; rendered at the top screen's scale "
+             "{} times, at the bottom screen's {}; {} pictures copied into the bottom screen's "
+             "buffers",
+             resolution_scale_factor, bottom_scale_factor, top_uses, bottom_uses, bottom_copies);
+    top_uses = bottom_uses = bottom_copies = 0;
 }
 
 template <class T>
@@ -296,6 +567,10 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
     dst_params.res_scale = src_info.res_scale;
     dst_params.UpdateParams();
 
+    // (A copy into a screen's display buffer, as a display transfer into one: see there)
+    NoteCopiedOut(src_info.addr, src_info.end, src_params.GetInterval(),
+                  ScreenOfBuffer(config.GetPhysicalOutputAddress()));
+
     auto [dst_surface_id, dst_rect] = GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
     if (!dst_surface_id) {
         return false;
@@ -398,7 +673,8 @@ bool RasterizerCache<T>::AccelerateTextureCopy(const Pica::DisplayTransferConfig
 }
 
 template <class T>
-bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config) {
+bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferConfig& config,
+                                                    bool filter_tiled_downscales) {
     const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 1.f, 1.f},
                            "RasterizerCache::AccelerateDisplayTransfer ({})", config.DebugName()};
 
@@ -432,16 +708,41 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
                            Pica::BytesPerPixel(config.output_format);
     }
 
-    auto [src_surface_id, src_rect] = GetSurfaceSubRect(src_params, ScaleMatch::Ignore, true);
+    // What goes into a screen's display buffer is that screen's picture: the rows it was drawn
+    // through are marked (ScreenCopy). Where the bottom screen has a scale of its own, its
+    // picture stays at that scale through the copy instead of being made an image of the top
+    // screen's scale first.
+    const int screen = ScreenOfBuffer(config.GetPhysicalOutputAddress());
+    const bool bottom_copy = screen == 1 && ScreensDiffer();
+    if (bottom_copy) {
+        src_params.res_scale = bottom_scale_factor;
+    }
+
+    const auto source_match = bottom_copy ? ScaleMatch::Exact
+                                          : IsNativeDownscale(src_params) ? ScaleMatch::Exact
+                                                                          : ScaleMatch::Ignore;
+    auto [src_surface_id, src_rect] = GetSurfaceSubRect(src_params, source_match, true);
     if (!src_surface_id) {
         return false;
     }
 
-    dst_params.res_scale = slot_surfaces[src_surface_id].res_scale;
-    dst_params.sample_count = slot_surfaces[src_surface_id].sample_count;
+    // A tiled 2x2 downsample produces texels that the game can sample again (e.g. bloom).
+    // Preserving host-resolution detail in those texels separates the blur taps on screen.
+    const auto& input = slot_surfaces[src_surface_id];
+    NoteCopiedOut(input.addr, input.end, src_params.GetInterval(), screen);
+    const bool native_copy = filter_tiled_downscales && config.scaling == config.ScaleXY &&
+                             src_params.is_tiled && dst_params.is_tiled &&
+                             src_params.width % 2 == 0 && src_params.height % 2 == 0 &&
+                             !input.IsCustom() && input.type == SurfaceType::Color &&
+                             !True(input.flags & SurfaceFlagBits::ShadowSource) &&
+                             input.sample_count == 1;
+    dst_params.res_scale = native_copy ? Common::ResolutionScale{}
+                                       : bottom_copy ? bottom_scale_factor : input.res_scale;
+    dst_params.sample_count = input.sample_count;
 
-    const auto [dst_surface_id, dst_rect] =
-        GetSurfaceSubRect(dst_params, ScaleMatch::Upscale, false);
+    const auto match = native_copy ? ScaleMatch::Exact
+                                   : bottom_copy ? ScaleMatch::Exact : ScaleMatch::Upscale;
+    const auto [dst_surface_id, dst_rect] = GetSurfaceSubRect(dst_params, match, false);
     if (!dst_surface_id) {
         return false;
     }
@@ -460,12 +761,26 @@ bool RasterizerCache<T>::AccelerateDisplayTransfer(const Pica::DisplayTransferCo
         return false;
     }
 
-    const TextureBlit texture_blit = {
+    TextureBlit texture_blit = {
         .src_level = src_surface.LevelOf(src_params.addr),
         .dst_level = dst_surface.LevelOf(dst_params.addr),
         .src_rect = src_rect,
         .dst_rect = dst_rect,
     };
+    if (native_copy) {
+        // Guest buffers may overlap even when their different pitches require separate
+        // host textures. A blit into the very same host image needs the software path.
+        if (src_surface_id == dst_surface_id) {
+            return false;
+        }
+        if (!resolution_scale_factor.IsNative()) {
+            NoteNativeDownscale(dst_params);
+        }
+        texture_blit.native_src_rect = src_surface.GetSubRect(src_params);
+        if (config.flip_vertically) {
+            std::swap(texture_blit.native_src_rect->top, texture_blit.native_src_rect->bottom);
+        }
+    }
     runtime.BlitTextures(src_surface, dst_surface, texture_blit);
 
     InvalidateRegion(dst_params.addr, dst_params.size, dst_surface_id);
@@ -598,11 +913,27 @@ void RasterizerCache<T>::CopySurface(Surface& src_surface, Surface& dst_surface,
     const Common::ResolutionScale dst_scale = dst_surface.res_scale;
     const u32 src_sample_count = src_surface.sample_count;
     const u32 dst_sample_count = dst_surface.sample_count;
+    // The two screens share a buffer in some games and have images of it at their own scales.
+    // What one screen's image held is the other screen's picture, so the image that is filled
+    // takes the picture at its own size rather than growing to the other's: a bottom screen
+    // image would otherwise be made an image of the top screen's scale as soon as it is filled
+    // from it, and the scale asked for would never be the one found again.
+    const bool between_screens =
+        ScreensDiffer() && src_scale != dst_scale &&
+        src_surface.type == dst_surface.type && src_surface.addr == dst_surface.addr &&
+        src_surface.stride == dst_surface.stride &&
+        src_surface.pixel_format == dst_surface.pixel_format &&
+        (src_scale == resolution_scale_factor || src_scale == bottom_scale_factor) &&
+        (dst_scale == resolution_scale_factor || dst_scale == bottom_scale_factor) &&
+        True(src_surface.flags & SurfaceFlagBits::RenderTarget) &&
+        True(dst_surface.flags & SurfaceFlagBits::RenderTarget);
     // A surface takes on the scale of what it is filled from, except a shadow map that is
     // kept small on purpose: that one is filled by shrinking
-    if (((src_scale > dst_scale) || (src_sample_count > dst_sample_count)) &&
-        !IsNativeScaleShadowMap(dst_surface)) {
+    if (!between_screens && ((src_scale > dst_scale) || (src_sample_count > dst_sample_count)) &&
+        !IsNativeScaleShadowMap(dst_surface) &&
+        !(dst_scale.IsNative() && IsNativeDownscale(dst_surface))) {
         dst_surface.ScaleUp(src_scale, src_sample_count);
+        BumpCacheEpoch(0);
     }
 
     const auto src_rect = src_surface.GetScaledSubRect(subrect_params);
@@ -777,6 +1108,11 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
         initial_flags |= SurfaceFlagBits::ShadowSource;
     }
     params.UpdateParams();
+    const bool native_downscale = IsNativeDownscale(params);
+    if (native_downscale) {
+        params.res_scale = Common::ResolutionScale{};
+    }
+    const auto match = native_downscale ? ScaleMatch::Exact : ScaleMatch::Ignore;
     NoteFullSizeUse(params);
 
     const u32 min_width = info.width >> max_level;
@@ -788,7 +1124,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
             return NULL_SURFACE_ID;
         }
         const auto [src_surface_id, rect] =
-            GetSurfaceSubRect(params, ScaleMatch::Ignore, true, initial_flags);
+            GetSurfaceSubRect(params, match, true, initial_flags);
 
         // CreateSurface can grow slot_surfaces, so take Surface& after it returns
         params.res_scale = slot_surfaces[src_surface_id].res_scale;
@@ -812,7 +1148,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
         return NULL_SURFACE_ID;
     }
 
-    SurfaceId surface_id = GetSurface(params, ScaleMatch::Ignore, true, initial_flags);
+    SurfaceId surface_id = GetSurface(params, match, true, initial_flags);
     return surface_id ? surface_id : NULL_SURFACE_ID;
 }
 
@@ -903,7 +1239,8 @@ typename T::Surface& RasterizerCache<T>::GetTextureCube(const TextureCubeConfig&
 template <class T>
 FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color_fb,
                                                                 bool using_depth_fb,
-                                                                bool depth_overwritten) {
+                                                                bool depth_overwritten,
+                                                                bool color_overwritten) {
     const auto& config = regs.framebuffer.framebuffer;
 
     const s32 framebuffer_width = config.GetWidth();
@@ -916,9 +1253,31 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         static_cast<u32>(std::clamp(viewport_rect.bottom, 0, framebuffer_height)),
     };
 
+    // Which screen this use of the colour buffer is for, where the screens have scales of
+    // their own: what the game copied out of the buffer's rows tells (see ScreenCopy).
+    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+    Common::ResolutionScale target_scale = resolution_scale_factor;
+    if (using_color_fb && !shadow_rendering && ScreensDiffer()) {
+        const Common::Rectangle<s32> drawn = DrawnArea();
+        const Common::Rectangle<u32> drawn_clamped = {
+            static_cast<u32>(std::clamp(drawn.left, 0, framebuffer_width)),
+            static_cast<u32>(std::clamp(drawn.top, 0, framebuffer_height)),
+            static_cast<u32>(std::clamp(drawn.right, 0, framebuffer_width)),
+            static_cast<u32>(std::clamp(drawn.bottom, 0, framebuffer_height)),
+        };
+        SurfaceParams target;
+        target.addr = config.GetColorBufferPhysicalAddress();
+        target.width = static_cast<u32>(framebuffer_width);
+        target.height = static_cast<u32>(framebuffer_height);
+        target.stride = target.width;
+        target.is_tiled = true;
+        target.pixel_format = PixelFormatFromColorFormat(config.color_format);
+        target.UpdateParams();
+        target_scale = ScaleOfTarget(target, drawn_clamped);
+    }
+
     // The target of the draw before, asked for again with the cache as it was: what was
     // found then is what would be found now
-    const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
     const LastTarget asked = {
         .valid = true,
         .color_addr = config.GetColorBufferPhysicalAddress(),
@@ -931,7 +1290,7 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         .using_color = using_color_fb,
         .using_depth = using_depth_fb,
         .shadow_rendering = shadow_rendering,
-        .res_scale = resolution_scale_factor,
+        .res_scale = target_scale,
         .sample_count = sample_count,
         .validity_epoch = SurfaceBase::validity_epoch,
     };
@@ -964,7 +1323,7 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
 
     SurfaceParams color_params;
     color_params.is_tiled = true;
-    color_params.res_scale = resolution_scale_factor;
+    color_params.res_scale = target_scale;
     color_params.sample_count = sample_count;
     color_params.width = config.GetWidth();
     color_params.height = config.GetHeight();
@@ -1007,7 +1366,11 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
     depth_params.pixel_format = PixelFormatFromDepthFormat(config.depth_format);
     depth_params.UpdateParams();
 
-    ApplyDownscaledTargetScale(color_params, depth_params);
+    if (using_color_fb && !using_depth_fb && !shadow_rendering && IsNativeDownscale(color_params)) {
+        color_params.res_scale = Common::ResolutionScale{};
+    } else {
+        ApplyDownscaledTargetScale(color_params, depth_params, using_depth_fb);
+    }
 
     auto color_vp_interval = color_params.GetSubRectInterval(viewport_clamped);
     auto depth_vp_interval = depth_params.GetSubRectInterval(viewport_clamped);
@@ -1046,7 +1409,8 @@ FramebufferHelper<T> RasterizerCache<T>::GetFramebufferSurfaces(bool using_color
         color_level = color_surface.LevelOf(color_params.addr);
         color_surface.flags |= SurfaceFlagBits::RenderTarget;
         ValidateSurface(color_id, boost::icl::first(color_vp_interval),
-                        boost::icl::length(color_vp_interval));
+                        boost::icl::length(color_vp_interval), true,
+                        !(color_overwritten && ScreensDiffer()));
     }
     if (depth_id) {
         // Validation can grow slot_surfaces, reference lifetime should expire after validation
@@ -1168,7 +1532,8 @@ void RasterizerCache<T>::NoteFullSizeUse(const SurfaceParams& params) {
 
 template <class T>
 void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
-                                                    SurfaceParams& depth_params) {
+                                                    SurfaceParams& depth_params,
+                                                    bool using_depth_fb) {
     // A display transfer with scaling halves its source in one or both directions. The host
     // shrinks with a nearest-neighbour blit, so at the full resolution scale half (or three
     // quarters) of the pixels rendered to such a target are thrown away. Rendering at half the
@@ -1181,6 +1546,11 @@ void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
     if (!target) {
         return;
     }
+    // Once drawn to with a depth buffer the target counts as a 3D scene for good (a game that
+    // draws a scene bigger than it shows it does so with a depth buffer). Should that first
+    // happen in the middle of a frame, the contents move to the half scale surface from here
+    // on, as they do on any change of scale.
+    target->with_depth = target->with_depth || using_depth_fb;
     if (target->shrunk_x || target->shrunk_xy || target->used_at_full_size) {
         // First draw since the target was last used, which shows what this draw will be used
         // for. Anything that showed the contents at full size (a plain display transfer, a
@@ -1191,14 +1561,48 @@ void RasterizerCache<T>::ApplyDownscaledTargetScale(SurfaceParams& color_params,
         target->shrunk_x = target->shrunk_xy = target->used_at_full_size = false;
     }
 
-    // With no upscaling, or too little of it to halve, the target keeps its size.
-    if (resolution_scale_factor < Common::ResolutionScale::Whole(2) || sample_count != 1 ||
-        !runtime.SupportsHalfScaleTargets() ||
+    // The runtime may also render below the guest size (half of 1x), or every target shown
+    // only shrunk; not every runtime has these queries.
+    bool supports_below_native = false;
+    bool supports_without_depth = false;
+    if constexpr (requires(const Runtime& r) {
+                      r.SupportsHalfScaleTargetsBelowNative();
+                      r.HalfScaleTargetsWithoutDepth();
+                  }) {
+        supports_below_native = runtime.SupportsHalfScaleTargetsBelowNative();
+        supports_without_depth = runtime.HalfScaleTargetsWithoutDepth();
+    }
+    // With no upscaling, or too little of it to halve, the target keeps its size, unless the
+    // runtime can also render below the guest size (half of 1x): the shrink that the game
+    // asks for then copies host pixels one to one.
+    if ((resolution_scale_factor < Common::ResolutionScale::Whole(2) &&
+         !supports_below_native) ||
+        sample_count != 1 || !runtime.SupportsHalfScaleTargets() ||
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyFullScaleTargets)) {
         return;
     }
-    color_params.half_scale_x = depth_params.half_scale_x = target->half_x;
-    color_params.half_scale_y = depth_params.half_scale_y = target->half_y;
+    // Unless the runtime takes every target, only a 3D scene is drawn at half scale. A target
+    // drawn without depth is a post-processing step (a blur or glow chain made by shrinking
+    // a picture again and again): drawing it smaller saves next to nothing and changes what
+    // the filters sample.
+    const bool eligible = target->with_depth || supports_without_depth;
+    const bool half_x = eligible && target->half_x;
+    const bool half_y = eligible && target->half_y;
+    if (half_x != target->applied_x || half_y != target->applied_y) {
+        // A change moves the contents to a surface of the other size: worth knowing when it
+        // keeps happening
+        target->applied_x = half_x;
+        target->applied_y = half_y;
+        static u32 changes = 0;
+        if (++changes <= 16 || changes % 256 == 0) {
+            LOG_INFO(HW_GPU,
+                     "Half scale target {:08X} {}x{} {} now half x {} y {} ({} changes)",
+                     target->addr, target->width, target->height,
+                     target->with_depth ? "with depth" : "colour only", half_x, half_y, changes);
+        }
+    }
+    color_params.half_scale_x = depth_params.half_scale_x = half_x;
+    color_params.half_scale_y = depth_params.half_scale_y = half_y;
 }
 
 template <class T>
@@ -1514,6 +1918,19 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
             continue;
         }
 
+        // A tile-aligned alias need not begin at the same column as the render target.
+        static const bool copy_tiles = [] {
+            const char* value = std::getenv("AZAHAR_GL_COPY_TILES");
+            return value && value[0] == '1';
+        }();
+        if (copy_tiles && !use_custom_textures && !dump_textures) {
+            const auto copied = CopyDirtyTiles(surface_id, interval);
+            if (!boost::icl::is_empty(copied)) {
+                notify_validated(copied);
+                continue;
+            }
+        }
+
         // Games reuse memory for surfaces of another shape, so the newest contents of this
         // region can sit in surfaces that lay the same bytes out differently. Convert those on
         // the host GPU. Not for a caller that can do without the old contents (allow_download
@@ -1557,7 +1974,7 @@ bool RasterizerCache<T>::ValidateSurface(SurfaceId surface_id, PAddr addr, u32 s
     // Filtered mipmaps often look really bad. We can achieve better quality by
     // generating them from the base level.
     Surface& surface = slot_surfaces[surface_id];
-    if (!surface.res_scale.IsNative() && level != 0) {
+    if (!surface.IsUnscaled() && level != 0) {
         runtime.GenerateMipmaps(surface);
     }
     return true;
@@ -1569,6 +1986,7 @@ void RasterizerCache<T>::UploadSurface(Surface& surface, SurfaceInterval interva
     CITRA_TRACE_SCOPE("Surface::Upload");
     CITRA_HITCH_SCOPE(TextureUpload);
     CITRA_TRACE_COUNT(SurfaceUploads);
+    const Common::FrameTrace::Scope frame_trace{Common::FrameTrace::Cat::TexUpload};
 
     const SurfaceParams load_info = surface.FromInterval(interval);
     ASSERT(load_info.addr >= surface.addr && load_info.end <= surface.end);
@@ -1752,6 +2170,8 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
     CITRA_TRACE_SCOPE("Surface::Download");
     CITRA_HITCH_SCOPE_ABSORB(GpuReadback);
     CITRA_TRACE_COUNT(SurfaceDownloads);
+    const Common::FrameTrace::Scope frame_trace{Common::FrameTrace::Cat::TexDownload};
+    BumpCacheEpoch(1);
 
     const SurfaceParams flush_info = surface.FromInterval(interval);
     const u32 flush_start = boost::icl::first(interval);
@@ -1770,6 +2190,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
                      surface.is_tiled, surface.stride, surface.levels, surface.width,
                      surface.height, surface.addr);
 
+    const auto audit_start = std::chrono::steady_clock::now();
     const auto staging = runtime.FindStaging(
         flush_info.width * flush_info.height * surface.GetInternalBytesPerPixel(), false);
 
@@ -1780,6 +2201,7 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
         .texture_level = surface.LevelOf(flush_start),
     };
     surface.Download(download, staging);
+    const auto audit_download = std::chrono::steady_clock::now();
 
     MemoryRef dest_ptr = memory.GetPhysicalRef(flush_start);
     if (!dest_ptr) [[unlikely]] {
@@ -1789,6 +2211,19 @@ void RasterizerCache<T>::DownloadSurface(Surface& surface, SurfaceInterval inter
     const auto download_dest = dest_ptr.GetWriteBytes(flush_end - flush_start);
     EncodeTexture(flush_info, flush_start, flush_end, staging.mapped, download_dest,
                   runtime.NeedsConversion(surface));
+    if (std::getenv("NEROLI_READBACK_LOG")) {
+        const auto audit_end = std::chrono::steady_clock::now();
+        const auto ms = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        LOG_INFO(HW_GPU,
+                 "Readback {} {}x{} scale {} type {} @{:08X} interval {:08X}-{:08X} "
+                 "staging {} bytes: wait {:.2f} ms, encode {:.2f} ms",
+                 PixelFormatAsString(surface.pixel_format), flush_info.width, flush_info.height,
+                 surface.res_scale, static_cast<u32>(surface.type), flush_info.addr, flush_start,
+                 flush_end, staging.size, ms(audit_start, audit_download),
+                 ms(audit_download, audit_end));
+    }
 }
 
 template <class T>
@@ -1821,6 +2256,81 @@ void RasterizerCache<T>::DownloadFillSurface(Surface& surface, SurfaceInterval i
     if (backup_bytes) {
         std::memcpy(&dest_ptr[coarse_start_offset], &backup_data[0], backup_bytes);
     }
+}
+
+// Copy tile-aligned guest bytes between RGBA8 textures at the same integer scale.
+// Split at either image's row boundary, then coalesce consecutive rows into blits.
+template <class T>
+auto RasterizerCache<T>::CopyDirtyTiles(SurfaceId dest_id, SurfaceInterval interval)
+    -> SurfaceInterval {
+    auto& dest = slot_surfaces[dest_id];
+    const auto eligible = [](const Surface& s) {
+        return s.is_tiled && s.pixel_format == PixelFormat::RGBA8 &&
+               s.texture_type == TextureType::Texture2D &&
+               s.res_scale.Steps() >= Common::ResolutionScale::STEPS &&
+               s.res_scale.Steps() % Common::ResolutionScale::STEPS == 0 &&
+               !s.IsCustom() && !s.half_scale_x && !s.half_scale_y && s.levels == 1 &&
+               s.sample_count == 1 && s.width == s.stride && s.width >= 8 &&
+               s.width % 8 == 0 && s.height % 8 == 0;
+    };
+    if (!eligible(dest)) {
+        return {};
+    }
+
+    constexpr u32 tile_bytes = 64 * 4;
+    for (const auto& [region, owner] : RangeFromInterval(dirty_regions, interval)) {
+        const auto part = region & interval;
+        auto& src = slot_surfaces[owner];
+        if (owner == dest_id || !eligible(src) || src.width != dest.width ||
+            src.res_scale != dest.res_scale ||
+            !boost::icl::contains(src.GetInterval(), part) ||
+            !boost::icl::contains(dest.GetInterval(), part) || !src.IsRegionValid(part) ||
+            (part.lower() - src.addr) % tile_bytes || (part.lower() - dest.addr) % tile_bytes ||
+            (part.upper() - part.lower()) % tile_bytes) {
+            continue;
+        }
+        const u32 pitch = src.width / 8;
+        boost::container::small_vector<TextureCopy, 4> copies;
+        for (u32 addr = part.lower(); addr < part.upper();) {
+            const u32 a = (addr - src.addr) / tile_bytes;
+            const u32 b = (addr - dest.addr) / tile_bytes;
+            const u32 tiles = std::min({(part.upper() - addr) / tile_bytes,
+                                        pitch - a % pitch, pitch - b % pitch});
+            const Offset from{8 * (a % pitch), src.height - 8 * (1 + a / pitch)};
+            const Offset to{8 * (b % pitch), dest.height - 8 * (1 + b / pitch)};
+            const u32 width = tiles * 8;
+            auto merge = std::ranges::find_if(copies, [&](const TextureCopy& copy) {
+                return copy.extent.width == width && copy.src_offset.x == from.x &&
+                       copy.dst_offset.x == to.x && copy.src_offset.y == from.y + 8 &&
+                       copy.dst_offset.y == to.y + 8;
+            });
+            if (merge == copies.end()) {
+                copies.push_back(TextureCopy{.src_offset = from, .dst_offset = to,
+                                             .extent = {width, 8}});
+            } else {
+                merge->src_offset.y = from.y;
+                merge->dst_offset.y = to.y;
+                merge->extent.height += 8;
+            }
+            addr += tiles * tile_bytes;
+        }
+        NoteFullSizeUse(src);
+        const u32 scale = src.res_scale.RoundedUp();
+        for (auto& copy : copies) {
+            copy.src_offset.x *= scale;
+            copy.src_offset.y *= scale;
+            copy.dst_offset.x *= scale;
+            copy.dst_offset.y *= scale;
+            copy.extent.width *= scale;
+            copy.extent.height *= scale;
+        }
+        if (runtime.CopyTextures(src, dest, copies)) {
+            ++tile_copies;
+            tile_copy_bytes += part.upper() - part.lower();
+            return part;
+        }
+    }
+    return {};
 }
 
 template <class T>
@@ -1900,6 +2410,38 @@ bool RasterizerCache<T>::ValidateByRelayout(SurfaceId surface_id, const SurfaceI
 }
 
 template <class T>
+bool RasterizerCache<T>::IsNativeDownscale(const SurfaceParams& params) const {
+    if (!params.is_tiled || native_downscales.empty()) {
+        return false;
+    }
+    return std::ranges::any_of(native_downscales, [&](const NativeDownscale& target) {
+        return target.addr == params.addr && target.width == params.stride &&
+               target.format == params.pixel_format && params.height >= target.rows &&
+               params.height <= std::bit_ceil(target.rows);
+    });
+}
+
+template <class T>
+void RasterizerCache<T>::NoteNativeDownscale(const SurfaceParams& params) {
+    const auto target = std::ranges::find_if(native_downscales, [&](const NativeDownscale& entry) {
+        return entry.addr == params.addr && entry.width == params.width &&
+               entry.rows == params.height && entry.format == params.pixel_format;
+    });
+    if (target != native_downscales.end()) {
+        target->frame = late_frame;
+        return;
+    }
+    if (native_downscales.size() == 16) {
+        native_downscales.erase(
+            std::ranges::min_element(native_downscales, {}, &NativeDownscale::frame));
+    }
+    native_downscales.push_back(
+        {params.addr, params.end, params.width, params.height, params.pixel_format, late_frame});
+    last_target.valid = false;
+    ++surface_set_epoch;
+}
+
+template <class T>
 bool RasterizerCache<T>::IsNativeScaleShadowMap(const SurfaceParams& surface) const {
     if (!surface.res_scale.IsNative() || resolution_scale_factor.IsNative() ||
         (Common::TraceMarkers::Experiments() & Common::TraceMarkers::LegacyShadowMapScale)) {
@@ -1922,11 +2464,14 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
         }
         const Common::ResolutionScale res_scale = src_surface.res_scale;
         const u8 sample_count = src_surface.sample_count;
-        if (res_scale > surface.res_scale && IsNativeScaleShadowMap(surface)) {
+        if (res_scale > surface.res_scale &&
+            (IsNativeScaleShadowMap(surface) ||
+             (surface.res_scale.IsNative() && IsNativeDownscale(surface)))) {
             return false;
         }
         if ((res_scale > surface.res_scale) || (sample_count > surface.sample_count)) {
             surface.ScaleUp(res_scale, sample_count);
+            BumpCacheEpoch(2);
         }
         if (src_surface.half_scale_x != surface.half_scale_x ||
             src_surface.half_scale_y != surface.half_scale_y) {
@@ -1977,6 +2522,8 @@ bool RasterizerCache<T>::ValidateByReinterpretation(Surface& surface, SurfacePar
 
 template <class T>
 void RasterizerCache<T>::ClearAll(bool flush) {
+    native_downscales.clear();
+    last_target.valid = false;
     const auto flush_interval = PageMap::interval_type::right_open(0x0, 0xFFFFFFFF);
     // Force flush all surfaces from the cache
     if (flush) {
@@ -1996,12 +2543,19 @@ void RasterizerCache<T>::ClearAll(bool flush) {
     // Remove the whole cache without really looking at it.
     last_target.valid = false;
     surface_set_epoch++;
+    BumpCacheEpoch(3);
+    ForgetInvalidateMemos();
     memory.RasterizerClearSurfaceCells();
     readable_pages.clear();
     readable_count = 0;
     cached_pages -= flush_interval;
     dirty_regions.clear();
     page_table.clear();
+}
+
+template <class T>
+bool RasterizerCache<T>::AnySurfaceIn(PAddr addr, u32 size) {
+    return TouchesSurface(addr, size);
 }
 
 template <class T>
@@ -2030,6 +2584,8 @@ void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface
         const auto interval = size <= 8 ? region : region & flush_interval;
         Surface& surface = slot_surfaces[surface_id];
         ASSERT_MSG(surface.IsRegionValid(interval), "Region owner has invalid regions");
+        // (A write-back that finds nothing to write changes nothing)
+        BumpCacheEpoch(5);
 
         const DebugScope scope{runtime, Common::Vec4f{0.f, 0.f, 0.f, 1.f},
                                "RasterizerCache::FlushRegion (from {:#x} to {:#x})",
@@ -2059,6 +2615,9 @@ void RasterizerCache<T>::WriteBack(PAddr addr, u32 size, SurfaceId flush_surface
 
     // Reset dirty regions
     dirty_regions -= flushed_intervals;
+    if (!boost::icl::is_empty(flushed_intervals)) {
+        BumpCacheEpoch(6);
+    }
 }
 
 template <class T>
@@ -2073,7 +2632,133 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         return;
     }
 
+    if (!InvalidateMemoOn()) {
+        InvalidateRegionWhole(addr, size, region_owner_id);
+        return;
+    }
+    if (!region_owner_id) {
+        // The CPU's: nothing found before holds
+        ForgetInvalidateMemos();
+        BumpCacheEpoch(7);
+        InvalidateRegionWhole(addr, size, region_owner_id);
+        BumpCacheEpoch(8);
+        return;
+    }
+
+    // A draw into a stretch of the target that a draw before drew into, with nothing changed
+    // since (no surface came or went, nothing changed of what is valid of any, of the dirty
+    // regions, the readable pages, the native downscales, the scales, nor of what the memory
+    // has noted as written): what that InvalidateRegion left holds for all of this stretch.
+    // The other surfaces are invalid there already, the owner is valid there, its pages are
+    // not readable, noted as written, and the dirty regions have the owner for it. Doing it
+    // all again would only count the owner's modification tick up.
+    invalidate_memo_calls++;
+    const PAddr end = addr + size;
+    const u64 note_gen = memory.GpuNoteGeneration();
+    InvalidateMemo* same_owner = nullptr;
+    for (InvalidateMemo& memo : invalidate_memos) {
+        if (!memo.valid || memo.owner != region_owner_id) {
+            continue;
+        }
+        same_owner = &memo;
+        if (memo.cache_epoch == cache_mutation_epoch && memo.set_epoch == surface_set_epoch &&
+            memo.validity_epoch == SurfaceBase::validity_epoch && memo.note_gen == note_gen &&
+            memo.addr <= addr && end <= memo.end) {
+            invalidate_memo_hits++;
+            if (InvalidateMemoCheck()) [[unlikely]] {
+                // Does it all the same and counts what it did that the memo would have missed
+                const u64 cache_before = cache_mutation_epoch;
+                const u64 set_before = surface_set_epoch;
+                const u64 validity_before = SurfaceBase::validity_epoch;
+                const u64 notes_before = memory.GpuWrittenNoteChanges();
+                InvalidateRegionWhole(addr, size, region_owner_id);
+                if (cache_before != cache_mutation_epoch || set_before != surface_set_epoch ||
+                    validity_before != SurfaceBase::validity_epoch ||
+                    note_gen != memory.GpuNoteGeneration() ||
+                    notes_before != memory.GpuWrittenNoteChanges()) {
+                    if (invalidate_memo_misses_found++ < 20) {
+                        LOG_WARNING(HW_GPU,
+                                    "Invalidate memo check: {:#x}+{:#x} owner {} changed "
+                                    "cache {} set {} validity {} note gen {} notes {}",
+                                    addr, size, region_owner_id.index,
+                                    cache_mutation_epoch - cache_before,
+                                    surface_set_epoch - set_before,
+                                    SurfaceBase::validity_epoch - validity_before,
+                                    memory.GpuNoteGeneration() - note_gen,
+                                    memory.GpuWrittenNoteChanges() - notes_before);
+                    }
+                    memo.valid = false;
+                }
+                return;
+            }
+            slot_surfaces[region_owner_id].modification_tick++;
+            return;
+        }
+        // For the log: what kept the memo from answering
+        if (memo.cache_epoch != cache_mutation_epoch) {
+            invalidate_memo_miss_why[0]++;
+        }
+        if (memo.set_epoch != surface_set_epoch) {
+            invalidate_memo_miss_why[1]++;
+        }
+        if (memo.validity_epoch != SurfaceBase::validity_epoch) {
+            invalidate_memo_miss_why[2]++;
+        }
+        if (memo.note_gen != note_gen) {
+            invalidate_memo_miss_why[3]++;
+        }
+        if (addr < memo.addr || memo.end < end) {
+            invalidate_memo_miss_why[4]++;
+        }
+        break;
+    }
+
+    InvalidateRegionWhole(addr, size, region_owner_id);
+
+    // What it leaves, by the counts after it. A memo of the same owner that still holds (so
+    // that this changed nothing either) and touches this stretch is made to cover both.
+    const u64 note_gen_after = memory.GpuNoteGeneration();
+    if (same_owner && same_owner->cache_epoch == cache_mutation_epoch &&
+        same_owner->set_epoch == surface_set_epoch &&
+        same_owner->validity_epoch == SurfaceBase::validity_epoch &&
+        same_owner->note_gen == note_gen_after && addr <= same_owner->end &&
+        same_owner->addr <= end) {
+        same_owner->addr = std::min(same_owner->addr, addr);
+        same_owner->end = std::max(same_owner->end, end);
+        return;
+    }
+    InvalidateMemo* slot = same_owner;
+    if (!slot) {
+        slot = &invalidate_memos[invalidate_memo_next];
+        invalidate_memo_next = (invalidate_memo_next + 1) % invalidate_memos.size();
+    }
+    *slot = InvalidateMemo{
+        .valid = true,
+        .owner = region_owner_id,
+        .addr = addr,
+        .end = end,
+        .cache_epoch = cache_mutation_epoch,
+        .set_epoch = surface_set_epoch,
+        .validity_epoch = SurfaceBase::validity_epoch,
+        .note_gen = note_gen_after,
+    };
+}
+
+template <class T>
+void RasterizerCache<T>::InvalidateRegionWhole(PAddr addr, u32 size, SurfaceId region_owner_id) {
     const SurfaceInterval invalid_interval(addr, addr + size);
+
+    // A CPU write or a new high-resolution render can reuse these same guest bytes.
+    if (!native_downscales.empty() &&
+        (!region_owner_id || (slot_surfaces[region_owner_id].type != SurfaceType::Fill &&
+                              !slot_surfaces[region_owner_id].res_scale.IsNative()))) {
+        if (std::erase_if(native_downscales, [&](const NativeDownscale& target) {
+                return target.addr < invalid_interval.upper() && addr < target.end;
+            })) {
+            last_target.valid = false;
+            ++surface_set_epoch;
+        }
+    }
 
     if (region_owner_id) {
         Surface& region_owner = slot_surfaces[region_owner_id];
@@ -2122,9 +2807,11 @@ void RasterizerCache<T>::InvalidateRegion(PAddr addr, u32 size, SurfaceId region
         if (held == dirty_regions.end() || held->second != region_owner_id ||
             !boost::icl::contains(held->first, invalid_interval)) {
             dirty_regions.set({invalid_interval, region_owner_id});
+            BumpCacheEpoch(9);
         }
     } else {
         dirty_regions.erase(invalid_interval);
+        BumpCacheEpoch(10);
     }
 
     for (const SurfaceId surface_id : remove_surfaces) {
@@ -2140,6 +2827,10 @@ void RasterizerCache<T>::InvalidateRows(PAddr addr, u32 row_size, u32 row_stride
     }
 
     const u32 size = (rows - 1) * row_stride + row_size;
+    // Changes the sets row by row by hand: nothing an InvalidateRegion found before holds
+    ForgetInvalidateMemos();
+    BumpCacheEpoch(11);
+    SCOPE_EXIT({ BumpCacheEpoch(12); });
     DropReadable(addr, size);
     memory.NoteGpuWritten(addr, size);
     Surface& region_owner = slot_surfaces[region_owner_id];
@@ -2475,6 +3166,10 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 
 template <class T>
 void RasterizerCache<T>::UnregisterAll() {
+    native_downscales.clear();
+    BumpCacheEpoch(13);
+    ForgetInvalidateMemos();
+    last_target.valid = false;
     FlushAll();
     for (auto& [page, surfaces] : page_table) {
         while (!surfaces.empty()) {
@@ -2483,6 +3178,12 @@ void RasterizerCache<T>::UnregisterAll() {
     }
     runtime.Finish();
     RunGarbageCollector(true);
+}
+
+template <class T>
+bool RasterizerCache<T>::LateReadbacksDepthAllowed() {
+    const char* const value = std::getenv("AZAHAR_VK_LATE_DEPTH");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 template <class T>
@@ -2498,26 +3199,49 @@ void RasterizerCache<T>::NoteReadbackForGame(PAddr addr, u32 size) {
     const SurfaceInterval interval(addr, addr + size);
     for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, interval)) {
         const Surface& surface = slot_surfaces[surface_id];
-        if (surface.type != SurfaceType::Color || surface.levels != 1 ||
-            surface.width * surface.height > LATE_PIXELS) {
+        const bool depth = surface.type == SurfaceType::Depth ||
+                           surface.type == SurfaceType::DepthStencil;
+        const bool late_depth = depth && LateReadbacksDepthAllowed();
+        if ((surface.type != SurfaceType::Color && !late_depth) || surface.levels != 1) {
             continue;
         }
+        if (addr < surface.addr || addr + size > surface.end) {
+            continue;
+        }
+        const SurfaceParams portion = surface.FromInterval(interval);
+        if (late_depth) {
+            // On a large depth target only the subrange the game asks for is copied
+            // late; a whole-screen target would cost too much every frame.
+            if (portion.width * portion.height > LATE_PIXELS) {
+                continue;
+            }
+        } else if (surface.width * surface.height > LATE_PIXELS) {
+            continue;
+        }
+        // A depth target read every few frames rather than every frame: the same
+        // one-frame-late copy is still enough for the small periodic effect MK7 does.
+        const u32 needed_streak = late_depth ? 3 : LATE_STREAK;
+        const u64 frame_gap = late_depth ? 12 : LATE_FRAME_GAP;
+        const PAddr entry_addr = late_depth ? addr : surface.addr;
+        const u32 entry_size = late_depth ? size : surface.size;
         auto entry = std::ranges::find_if(late_readbacks, [&](const LateReadback& candidate) {
-            return candidate.addr == surface.addr && candidate.size == surface.size;
+            return candidate.addr == entry_addr && candidate.size == entry_size;
         });
         if (entry == late_readbacks.end()) {
             if (late_readbacks.size() >= 16) {
                 continue;
             }
-            late_readbacks.push_back({.addr = surface.addr, .size = surface.size});
+            late_readbacks.push_back(
+                {.addr = entry_addr, .size = entry_size, .depth = late_depth});
             entry = late_readbacks.end() - 1;
         }
+        entry->depth = late_depth;
         if (late_frame != entry->last_read_frame) {
             entry->streak =
-                late_frame - entry->last_read_frame <= LATE_FRAME_GAP ? entry->streak + 1 : 1;
+                late_frame - entry->last_read_frame <= frame_gap ? entry->streak + 1 : 1;
             entry->last_read_frame = late_frame;
         }
-        if (entry->streak < LATE_STREAK) {
+        if (entry->streak < needed_streak) {
             continue;
         }
         if (!entry->late) {
@@ -2525,10 +3249,11 @@ void RasterizerCache<T>::NoteReadbackForGame(PAddr addr, u32 size) {
             LOG_INFO(HW_GPU,
                      "The game reads a {}x{} image back every frame (at {:08X}): it gets it a "
                      "frame late from here on, without the wait for the GPU",
-                     surface.width, surface.height, surface.addr);
+                     late_depth ? portion.width : surface.width,
+                     late_depth ? portion.height : surface.height, entry->addr);
         }
         // This read still waits, and leaves memory as the surface is; the next ones do not
-        memory.ExemptReads(surface.addr, surface.size);
+        memory.ExemptReads(entry->addr, entry->size);
     }
 }
 
@@ -2552,8 +3277,18 @@ void RasterizerCache<T>::ServeLateReadbacks() {
         const SurfaceInterval whole(entry.addr, entry.addr + entry.size);
         for (const auto& [region, surface_id] : RangeFromInterval(dirty_regions, whole)) {
             Surface& surface = slot_surfaces[surface_id];
-            if (surface.addr != entry.addr || surface.size != entry.size ||
-                surface.type != SurfaceType::Color || !surface.IsRegionValid(whole)) {
+            const bool depth = surface.type == SurfaceType::Depth ||
+                               surface.type == SurfaceType::DepthStencil;
+            if (entry.depth) {
+                if (!depth || !LateReadbacksDepthAllowed() || entry.addr < surface.addr ||
+                    entry.addr + entry.size > surface.end) {
+                    continue;
+                }
+            } else if (surface.type != SurfaceType::Color || surface.addr != entry.addr ||
+                       surface.size != entry.size) {
+                continue;
+            }
+            if (!surface.IsRegionValid(whole)) {
                 continue;
             }
             const SurfaceParams info = surface.FromInterval(whole);
@@ -2607,6 +3342,7 @@ void RasterizerCache<T>::NoteCpuRead(PAddr addr, u32 size) {
         }
         readable_pages[word] |= bit;
         ++readable_count;
+        BumpCacheEpoch(14);
         memory.RasterizerMarkRegionReadable(start, Memory::CITRA_PAGE_SIZE, true);
     }
 }
@@ -2632,6 +3368,7 @@ void RasterizerCache<T>::DropReadable(PAddr addr, u32 size, bool tell_memory) {
         }
         readable_pages[word] &= ~bit;
         --readable_count;
+        BumpCacheEpoch(15);
         if (tell_memory) {
             memory.RasterizerMarkRegionReadable(static_cast<PAddr>(page << Memory::CITRA_PAGE_BITS),
                                                 Memory::CITRA_PAGE_SIZE, false);

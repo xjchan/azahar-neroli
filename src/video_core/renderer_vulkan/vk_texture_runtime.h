@@ -208,6 +208,17 @@ public:
         return true;
     }
 
+    /// Half scale only with upscaling: the surfaces here take a native scale to mean the
+    /// guest size
+    bool SupportsHalfScaleTargetsBelowNative() const noexcept {
+        return false;
+    }
+
+    /// Every target shown only shrunk is drawn at half scale, as before
+    bool HalfScaleTargetsWithoutDepth() const noexcept {
+        return true;
+    }
+
     /// A blit that fills all of a surface is not recorded at once. Games move an image
     /// through several buffers before it is shown (Luigi's Mansion: Dark Moon five times a
     /// frame, each the size of half its picture), and most of what that makes is read only

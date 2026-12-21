@@ -224,7 +224,7 @@ vk::ImageSubresourceRange MakeSubresourceRange(vk::ImageAspectFlags aspect, u32 
     };
 }
 
-constexpr u64 UPLOAD_BUFFER_SIZE = 512_MiB;
+constexpr u64 UPLOAD_BUFFER_SIZE = 64_MiB;  /* RG DS: 400x480 needs a fraction of upstream's 512 MiB */
 constexpr u64 DOWNLOAD_BUFFER_SIZE = 16_MiB;
 
 } // Anonymous namespace

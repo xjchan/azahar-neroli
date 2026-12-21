@@ -223,6 +223,7 @@ PicaCore::PicaCore(Memory::MemorySystem& memory_, std::shared_ptr<DebugContext> 
 PicaCore::~PicaCore() = default;
 
 void PicaCore::InitializeRegs() {
+    ++twin_state_epoch;
     // Values initialized by GSP
     regs.internal.irq_autostop = 1;
     regs.internal.irq_mask = 0xFFFFFFF0;
@@ -386,6 +387,7 @@ static constexpr std::array<u32, 16> ExpandBitsToBytes = {
  * that would make debugging more complicated.
  */
 void PicaCore::ProcessCmdList(PAddr list, u32 size, bool ignore_list) [[hot]] {
+    CITRA_HITCH_SCOPE(PicaDecode);
     if (ignore_list) {
         list_copy = nullptr;
         signal_interrupt(Service::GSP::InterruptId::P3D, delay_generator.CalculateAndResetDelay());
@@ -594,6 +596,20 @@ void PicaCore::ForTwinRegisters(bool clears, Func&& func, bool light_vectors) co
 }
 
 u64 PicaCore::TwinState(bool clears, bool light_vectors) {
+    static const bool cache_enabled = std::getenv("NEROLI_PICA_STATE_CACHE") != nullptr;
+    const int cache_slot = clears ? 0 : light_vectors ? 1 : 2;
+    if (cache_enabled) {
+        const TwinStateCache& cached = twin_state_cache[cache_slot];
+        if (cached.valid && cached.epoch == twin_state_epoch) {
+            return cached.value;
+        }
+    }
+    auto finish = [&](u64 value) {
+        if (cache_enabled) {
+            twin_state_cache[cache_slot] = TwinStateCache{twin_state_epoch, value, true};
+        }
+        return value;
+    };
     const auto& array = regs.internal.reg_array;
     u64 state = clears ? 1 : light_vectors ? 2 : 3;
     ForTwinRegisters(
@@ -607,13 +623,13 @@ u64 PicaCore::TwinState(bool clears, bool light_vectors) {
         state = Common::HashCombine(state, Common::ComputeHash64(fog.lut.data(), sizeof(fog.lut)));
     }
     if (clears) {
-        return state;
+        return finish(state);
     }
     state = Common::HashCombine(state, RunnableHash(vs_setup, regs.internal.vs.main_offset));
     if (regs.internal.pipeline.use_gs != PipelineRegs::UseGS::No) {
         state = Common::HashCombine(state, RunnableHash(gs_setup, regs.internal.gs.main_offset));
     }
-    return state;
+    return finish(state);
 }
 
 u64 PicaCore::RunnableHash(ShaderSetup& setup, u32 main) {
@@ -1067,9 +1083,9 @@ const PicaCore::UniformsThatMatter* PicaCore::FloatUniformsThatMatter() {
             const bool inverted = opcode.EffectiveOpCode() == OpCode::Id::MADI;
             const Source s1 = source(instr.mad.GetSrc1(inverted), 0);
             const Source s2 = source(instr.mad.GetSrc2(inverted),
-                                     inverted ? 0 : instr.mad.address_register_index);
+                                     inverted ? 0u : instr.mad.address_register_index.Value());
             const Source s3 = source(instr.mad.GetSrc3(inverted),
-                                     inverted ? instr.mad.address_register_index : 0);
+                                     inverted ? instr.mad.address_register_index.Value() : 0u);
             const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
                                               static_cast<u32>(swizzle.src1_selector_1.Value()),
                                               static_cast<u32>(swizzle.src1_selector_2.Value()),
@@ -1103,9 +1119,9 @@ const PicaCore::UniformsThatMatter* PicaCore::FloatUniformsThatMatter() {
         const SwizzlePattern swizzle = {swizzles[instr.common.operand_desc_id]};
         const bool inverted = (opcode.GetInfo().subtype & OpCode::Info::SrcInversed) != 0;
         const Source s1 = source(instr.common.GetSrc1(inverted),
-                                 inverted ? 0 : instr.common.address_register_index);
+                                 inverted ? 0u : instr.common.address_register_index.Value());
         const Source s2 = source(instr.common.GetSrc2(inverted),
-                                 inverted ? instr.common.address_register_index : 0);
+                                 inverted ? instr.common.address_register_index.Value() : 0u);
         const std::array<u32, 4> pick1 = {static_cast<u32>(swizzle.src1_selector_0.Value()),
                                           static_cast<u32>(swizzle.src1_selector_1.Value()),
                                           static_cast<u32>(swizzle.src1_selector_2.Value()),
@@ -2191,6 +2207,7 @@ void PicaCore::WriteInternalRegBatch(u32 id, const u32* values, u32 count, u32 m
     regs.internal.reg_array[id] =
         (regs.internal.reg_array[id] & ~write_mask) | (values[count - 1] & write_mask);
     dirty_regs.Set(id);
+    ++twin_state_epoch;
 
     if (reg_impl_flags_lut[id].SupportsBatch()) {
         // If the register supports batch then call the handler.
@@ -2255,6 +2272,7 @@ void PicaCore::WriteInternalRegSequential(u32 id, const u32* __restrict values, 
                     batch_dst[i] = (batch_dst[i] & ~write_mask) | (batch_src[i] & write_mask);
                 }
                 dirty_regs.SetRange(reg, batch_count);
+                ++twin_state_epoch;
             }
             offset += batch_count;
         }
@@ -2293,6 +2311,7 @@ void PicaCore::WriteInternalReg(u32 id, u32 value, u32 mask, bool& stop_requeste
         FlushSoftwareBatch();
     }
     regs.internal.reg_array[id] = new_value;
+    ++twin_state_epoch;
 
     if (debug_context) [[unlikely]] {
         // Track register write.
@@ -2614,6 +2633,7 @@ void PicaCore::TellRulesOfImmediateDraw() {
 }
 
 void PicaCore::DrawArrays(bool is_indexed) {
+    CITRA_HITCH_SCOPE(DrawSetup);
     MICROPROFILE_SCOPE(GPU_Drawing);
     CITRA_TRACE_SCOPE_DETAIL("PICA::DrawArrays");
     if ((Common::TraceMarkers::Experiments2() & Common::TraceMarkers::MeasureCommandLists) != 0)
@@ -2623,18 +2643,24 @@ void PicaCore::DrawArrays(bool is_indexed) {
 
     // The scales for a top screen shown at another shape than the console's. Draws shaded here
     // that wait to be drawn together go out with the scales they were given.
-    if (const WideScales scales = DecideWideScales(is_indexed); scales != wide_scales) {
-        FlushSoftwareBatch();
-        wide_scales = scales;
+    {
+        CITRA_HITCH_SCOPE(DrawState);
+        if (const WideScales scales = DecideWideScales(is_indexed); scales != wide_scales) {
+            FlushSoftwareBatch();
+            wide_scales = scales;
+        }
     }
 
     // A draw that need not be made is left out: one whose result nobody sees, one that only
     // makes over again what is there (VideoCore::WorkRules). The registers were written as
     // usual.
     Facts facts{*this, is_indexed, false};
-    if (work_rules != nullptr && work_rules->LeavesOutDraw(facts)) {
-        CITRA_FRAME_DUMP("draw left out: {}", work_rules->LastWhy());
-        return;
+    {
+        CITRA_HITCH_SCOPE(DrawRules);
+        if (work_rules != nullptr && work_rules->LeavesOutDraw(facts)) {
+            CITRA_FRAME_DUMP("draw left out: {}", work_rules->LastWhy());
+            return;
+        }
     }
 
     // Track vertex in the debug recorder.
@@ -2713,7 +2739,12 @@ void PicaCore::DrawArrays(bool is_indexed) {
                                    overwrites && may_overwrite_depth);
 
     // Attempt to use hardware vertex shaders if possible.
-    if (accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed)) {
+    bool accelerated = false;
+    {
+        CITRA_HITCH_SCOPE(RasterizerSubmit);
+        accelerated = accelerate_draw && rasterizer->AccelerateDrawBatch(is_indexed);
+    }
+    if (accelerated) {
         rasterizer->NoteDrawOverwrites(false, false);
         CITRA_TRACE_COUNT(HwDraws);
         return;
@@ -2726,6 +2757,7 @@ void PicaCore::DrawArrays(bool is_indexed) {
     // We cannot accelerate the draw, so load and execute the vertex shader for each vertex.
     {
         CITRA_TRACE_SCOPE_DETAIL("PICA::SoftwareVertexShading");
+        CITRA_HITCH_SCOPE(VertexShading);
         LoadVertices(is_indexed);
     }
 
@@ -2739,7 +2771,10 @@ void PicaCore::DrawArrays(bool is_indexed) {
     if (on_its_own) {
         sw_batch_open = false;
         sw_batch_draws = 0;
-        rasterizer->DrawTriangles();
+        {
+            CITRA_HITCH_SCOPE(RasterizerSubmit);
+            rasterizer->DrawTriangles();
+        }
         rasterizer->NoteDrawOverwrites(false, false);
     } else {
         sw_batch_open = true;
@@ -3442,6 +3477,8 @@ bool PicaCore::LargeMeshCoversPixels(bool is_indexed, u64 state) {
 }
 
 bool PicaCore::SmallDrawOutputHash(bool is_indexed, u64& hash) {
+    if (std::getenv("AZAHAR_NO_SMALL_DRAW_HASH") != nullptr)
+        return false;
     const auto& pipeline = regs.internal.pipeline;
     const u32 count = pipeline.num_vertices;
     if (pipeline.use_gs != PipelineRegs::UseGS::No || !primitive_assembler.IsEmpty() ||
@@ -3461,6 +3498,11 @@ bool PicaCore::SmallDrawOutputHash(bool is_indexed, u64& hash) {
     const VertexLoader loader(memory, pipeline);
     ShaderUnit shader_unit;
     ShaderEngine& engine = EngineForFewVertices();
+    if (std::getenv("AZAHAR_TRACE_HASH") != nullptr) {
+        std::fprintf(stderr, "HASH count=%u mask=%x setup=%p unit=%p\n", count,
+                     static_cast<u32>(regs.internal.vs.output_mask), (void*)&vs_setup,
+                     (void*)&shader_unit);
+    }
     // The output registers that are switched on, which is what the rasterizer is given of a
     // vertex, in their order
     const std::size_t outputs = std::min<std::size_t>(
@@ -3474,6 +3516,10 @@ bool PicaCore::SmallDrawOutputHash(bool is_indexed, u64& hash) {
         loader.LoadVertex(base_address, index, vertex, input, input_default_attributes);
         shader_unit.LoadInput(regs.internal.vs, input);
         engine.Run(vs_setup, shader_unit);
+        if (std::getenv("AZAHAR_TRACE_HASH") != nullptr) {
+            std::fprintf(stderr, "HASH after run index=%u bank=%d\n", index,
+                         (int)shader_unit.output_bank);
+        }
         AttributeBuffer output;
         shader_unit.WriteOutput(regs.internal.vs, output);
         result = Common::HashCombine(
@@ -4107,6 +4153,11 @@ constexpr std::array<s8, RegsInternal::NUM_REGS> SCAN_SLOTS = [] {
     slots[PICA_REG_INDEX(pipeline.command_buffer.size[0]) + 1] = State::Size1;
     slots[PICA_REG_INDEX(pipeline.command_buffer.addr[0])] = State::Addr0;
     slots[PICA_REG_INDEX(pipeline.command_buffer.addr[0]) + 1] = State::Addr1;
+    slots[PICA_REG_INDEX(framebuffer.framebuffer.depth_format)] = State::FbDepthFormat;
+    slots[PICA_REG_INDEX(framebuffer.framebuffer.color_format)] = State::FbColorFormat;
+    slots[PICA_REG_INDEX(framebuffer.framebuffer.depth_buffer_address)] = State::FbDepthAddr;
+    slots[PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address)] = State::FbColorAddr;
+    slots[PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address) + 1] = State::FbDims;
     slots[PICA_REG_INDEX(pipeline.command_buffer.trigger[0])] = SCAN_JUMP;
     slots[PICA_REG_INDEX(pipeline.command_buffer.trigger[0]) + 1] = SCAN_JUMP + 1;
     for (u32 i = 0; i < State::VERTEX_REGS; i++) {
@@ -4115,11 +4166,35 @@ constexpr std::array<s8, RegsInternal::NUM_REGS> SCAN_SLOTS = [] {
     return slots;
 }();
 
+static_assert(PICA_REG_INDEX(framebuffer.framebuffer.depth_format) + 1 ==
+              PICA_REG_INDEX(framebuffer.framebuffer.color_format));
+static_assert(PICA_REG_INDEX(framebuffer.framebuffer.depth_buffer_address) + 1 ==
+              PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address));
+
+/// The registers that draw: the two that start a draw, and the three a vertex of the
+/// immediate mode is given by (one may draw a primitive)
+constexpr bool IsDrawTrigger(u32 reg) {
+    return reg == PICA_REG_INDEX(pipeline.trigger_draw) ||
+           reg == PICA_REG_INDEX(pipeline.trigger_draw_indexed) ||
+           (reg >= PICA_REG_INDEX(pipeline.vs_default_attributes_setup.set_value[0]) &&
+            reg <= PICA_REG_INDEX(pipeline.vs_default_attributes_setup.set_value[2]));
+}
+static_assert(PICA_REG_INDEX(pipeline.trigger_draw) + 1 ==
+              PICA_REG_INDEX(pipeline.trigger_draw_indexed));
+constexpr bool RunHasDrawTrigger(u32 low, u32 high) {
+    return (low <= PICA_REG_INDEX(pipeline.trigger_draw_indexed) &&
+            high >= PICA_REG_INDEX(pipeline.trigger_draw)) ||
+           (low <= PICA_REG_INDEX(pipeline.vs_default_attributes_setup.set_value[2]) &&
+            high >= PICA_REG_INDEX(pipeline.vs_default_attributes_setup.set_value[0]));
+}
+
 /// Whether any of the registers `low` to `high` is one TakeCalledLists has to do with
 constexpr bool RunHasScanSlot(u32 low, u32 high) {
     const auto has = [low, high](u32 reg) { return low <= reg && reg <= high; };
     return has(PICA_REG_INDEX(irq_request)) || has(PICA_REG_INDEX(irq_compare)) ||
            has(PICA_REG_INDEX(irq_autostop)) ||
+           (low <= PICA_REG_INDEX(framebuffer.framebuffer.color_buffer_address) + 1 &&
+            high >= PICA_REG_INDEX(framebuffer.framebuffer.depth_format)) ||
            (low <= PICA_REG_INDEX(pipeline.command_buffer.trigger[0]) + 1 &&
             high >= PICA_REG_INDEX(pipeline.command_buffer.size[0]));
 }
@@ -4211,7 +4286,9 @@ PicaCore::ListScanState PicaCore::ListScanStateNow() const {
 
 bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u32 size,
                                u32 readable, ListScanState& state, bool follow_draws,
-                               std::vector<CalledListCopy>& lists, std::vector<u8>& taken) {
+                               std::vector<CalledListCopy>& lists, std::vector<u8>& taken,
+                               std::vector<std::pair<PAddr, u32>>& targets,
+                               bool& targets_unknown) {
     // More than any game's frame has (Kirby: Planet Robobot jumps some 3000 times a frame).
     // A list that jumps to itself would go on for ever.
     constexpr std::size_t MOST_LISTS = 32768;
@@ -4234,8 +4311,56 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
     u32 taken_in_memory = 0;
     u32 taken_bytes = 0;
 
+    // What a draw writes: the color buffer and the depth buffer the registers name now (also
+    // where writing to them is masked off: more is closed to the game than is written then,
+    // which costs it a wait at most)
+    constexpr std::size_t MOST_TARGETS = 16;
+    const auto add_target = [&](PAddr addr, u32 bytes) {
+        if (addr == 0 || bytes == 0) {
+            return;
+        }
+        for (const auto& [at, length] : targets) {
+            if (at == addr && length >= bytes) {
+                return;
+            }
+        }
+        if (targets.size() >= MOST_TARGETS) {
+            targets_unknown = true;
+            return;
+        }
+        targets.emplace_back(addr, bytes);
+    };
+    const auto note_draw = [&] {
+        if (!state.targets_known) {
+            targets_unknown = true;
+            return;
+        }
+        const u32 dims = state.regs[ListScanState::FbDims];
+        const u32 pixels = (dims & 0x7FF) * (((dims >> 12) & 0x3FF) + 1);
+        // Bytes per pixel as FramebufferRegs::BytesPerColorPixel and BytesPerDepthPixel say,
+        // and four for a value they do not know
+        const u32 color_format = (state.regs[ListScanState::FbColorFormat] >> 16) & 7;
+        const u32 color_bytes = color_format == 0 ? 4 : color_format == 1 ? 3 : color_format <= 4 ? 2 : 4;
+        const u32 depth_format = state.regs[ListScanState::FbDepthFormat] & 3;
+        const u32 depth_bytes = depth_format == 0 ? 2 : depth_format == 2 ? 3 : 4;
+        const PAddr color_addr = 8 * (state.regs[ListScanState::FbColorAddr] & 0x0FFFFFFF);
+        if (color_addr == 0) {
+            // No colour buffer named: not known where the draw writes
+            targets_unknown = true;
+            return;
+        }
+        add_target(color_addr, pixels * color_bytes);
+        add_target(8 * (state.regs[ListScanState::FbDepthAddr] & 0x0FFFFFFF), pixels * depth_bytes);
+    };
+
     const auto handle = [&](u32 id, u32 value, u32 mask) {
         const s8 slot = SCAN_SLOTS[id];
+        if (IsDrawTrigger(id)) {
+            note_draw();
+            if (slot < 0 || !follow_draws) {
+                return;
+            }
+        }
         if (slot >= SCAN_VERTEX) {
             // Where a draw's vertices and indices are, and the draw itself
             const u32 write_mask = ExpandBitsToBytes[mask];
@@ -4252,6 +4377,14 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         if (slot < SCAN_JUMP) {
             const u32 write_mask = ExpandBitsToBytes[mask];
             state.regs[slot] = (state.regs[slot] & ~write_mask) | (value & write_mask);
+            if (static_cast<u32>(slot) >= ListScanState::FbDepthFormat &&
+                static_cast<u32>(slot) <= ListScanState::FbDims && !state.targets_known) {
+                // Known again once a list has written all of them (whole)
+                if (write_mask == 0xFFFFFFFF) {
+                    state.targets_rewritten |= 1u << (slot - ListScanState::FbDepthFormat);
+                }
+                state.targets_known = state.targets_rewritten == 0x1F;
+            }
             // The interrupt a list ends with: the decoder stops there
             stop = static_cast<u32>(slot) == ListScanState::IrqRequest &&
                    any_byte_match(state.regs[ListScanState::IrqRequest],
@@ -4307,7 +4440,8 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         const u32 id = header.cmd_id;
         const u32 count = header.extra_data_length;
         const s8 own_slot = id < RegsInternal::NUM_REGS ? SCAN_SLOTS[id] : s8{-1};
-        const bool followed = own_slot >= 0 && (own_slot < SCAN_VERTEX || follow_draws);
+        const bool followed =
+            (own_slot >= 0 && (own_slot < SCAN_VERTEX || follow_draws)) || IsDrawTrigger(id);
         if (followed) [[unlikely]] {
             handle(id, value, header.parameter_mask);
             if (stop) {
@@ -4349,20 +4483,34 @@ bool PicaCore::TakeCalledLists(Memory::MemorySystem& memory, const u8* bytes, u3
         // The registers after it, one after the other. Those followed are picked out first:
         // a jump among them moves the walk, and the rest are still the old list's.
         if (!RunHasScanSlot(id + 1, id + have) &&
-            !(follow_draws && RunHasVertexSlot(id + 1, id + have))) [[likely]] {
+            !(follow_draws && RunHasVertexSlot(id + 1, id + have)) &&
+            !RunHasDrawTrigger(id + 1, id + have)) [[likely]] {
             continue;
         }
         // (No more of them than there are places in SCAN_SLOTS)
         std::array<std::pair<u32, u32>, 64> found;
         u32 found_count = 0;
+        bool found_all = true;
         for (u32 i = 0; i < have && id + 1 + i < RegsInternal::NUM_REGS; i++) {
             const s8 slot = SCAN_SLOTS[id + 1 + i];
-            if (slot >= 0 && (slot < SCAN_VERTEX || follow_draws) && found_count < found.size()) {
-                found[found_count++] = {id + 1 + i, head[first + i]};
+            if ((slot >= 0 && (slot < SCAN_VERTEX || follow_draws)) ||
+                IsDrawTrigger(id + 1 + i)) {
+                if (found_count < found.size()) {
+                    found[found_count++] = {id + 1 + i, head[first + i]};
+                } else {
+                    found_all = false;
+                }
             }
         }
         for (u32 i = 0; i < found_count && !stop; i++) {
             handle(found[i].first, found[i].second, header.parameter_mask);
+        }
+        if (!found_all) [[unlikely]] {
+            // Some were left out: a draw or a framebuffer register among them was not seen,
+            // and where draws write is not known until the lists have written them all again
+            targets_unknown = true;
+            state.targets_known = false;
+            state.targets_rewritten = 0;
         }
     }
     // Whatever the decoder reads behind the last list is in the buffer: also where a list

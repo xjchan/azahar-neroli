@@ -156,6 +156,11 @@ bool SetInputDescriptors(const retro_input_descriptor desc[]) {
     return environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void*)desc);
 }
 
+bool IsFastForwarding() {
+    bool active = false;
+    return environ_cb(RETRO_ENVIRONMENT_GET_FASTFORWARDING, &active) && active;
+}
+
 bool HasUpdatedConfig() {
     bool updated = false;
     return environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated;
@@ -269,7 +274,7 @@ void retro_get_system_info(struct retro_system_info* info) {
     info->library_name = "Azahar";
     info->library_version = Common::g_build_fullname;
     info->need_fullpath = true;
-    info->valid_extensions = "3ds|3dsx|z3dsx|elf|axf|cci|zcci|cxi|zcxi|app|bcci|bcxi";
+    info->valid_extensions = "3ds|3dsx|z3dsx|elf|axf|cci|zcci|cxi|zcxi|cia|app|bcci|bcxi";
 }
 
 void LibRetro::SubmitAudio(const int16_t* data, size_t frames) {
@@ -311,8 +316,8 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
     auto geom = ComputeLayoutGeometry();
     info->geometry.base_width = geom.width;
     info->geometry.base_height = geom.height;
-    // Max must cover the largest possible layout (SideScreen at 10x = 7200).
-    info->geometry.max_width = (Core::kScreenBottomWidth + Core::kScreenTopWidth) * 10;
-    info->geometry.max_height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * 10;
+    // Max must cover the largest possible layout (SideScreen at 2x = 1440; 10x would not fit in 1 GB of RAM).
+    info->geometry.max_width = (Core::kScreenBottomWidth + Core::kScreenTopWidth) * 2;
+    info->geometry.max_height = (Core::kScreenTopHeight + Core::kScreenBottomHeight) * 2;
     info->geometry.aspect_ratio = (float)geom.width / (float)geom.height;
 }

@@ -201,6 +201,13 @@ class FrameLimiter {
 public:
     using Clock = std::chrono::high_resolution_clock;
 
+    // The frontend owns the VBlank wait. Measure only work inside retro_run.
+    void NoteVideoConversion(std::chrono::microseconds time);
+    bool HasVideoStream(std::chrono::microseconds time) const;
+    void BeginExternalFrame(std::chrono::microseconds emulated);
+    void EndExternalFrame() { externally_paced = false; }
+    bool ExternallyPaced() const { return externally_paced; }
+
     void DoFrameLimiting(std::chrono::microseconds current_system_time_us);
 
     /// The emulated time between the last two calls of DoFrameLimiting, and how long the
@@ -258,6 +265,9 @@ public:
     }
 
 private:
+    std::chrono::microseconds previous_conversion{-1};
+    bool consecutive_conversions = false;
+    bool externally_paced = false;
     void WaitForFrameAdvance();
     /// `limit` is the speed the emulation is held to, zero if it is not held to any
     void MeasureSpeed(Clock::time_point now, std::chrono::microseconds emulated_time,

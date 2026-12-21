@@ -111,31 +111,40 @@ public:
     }
 
     std::tuple<Common::Vec3<float>, Common::Vec3<float>> GetStatus() const override {
-        Common::Vec3<float> accel = {0.0f, 0.0f, -1.0f}; // Default gravity pointing down
+        Common::Vec3<float> accel = {0.0f, -1.0f, 0.0f}; // 3DS gravity when at rest flat
         Common::Vec3<float> gyro = {0.0f, 0.0f, 0.0f};   // Default no rotation
 
         if (sensor_get_input_callback) {
             if (accel_enabled) {
-                // Get accelerometer data (in g units)
-                // LibRetro coordinate system matches 3DS: X=LEFT, Y=OUT, Z=UP
-                accel.x =
+                // LibRetro: X=right, Y=up, Z=toward the user, in g (proper acceleration).
+                // 3DS: X=left, Y=out, Z=up; its accelerometer reports gravity, so the
+                // sign is inverted as well.  Same conversion as the Android NDK motion
+                // device, so both frontends drive the HID service the same way.
+                const float x =
                     sensor_get_input_callback(port, RETRO_SENSOR_ACCELEROMETER_X) * sensitivity;
-                accel.y =
+                const float y =
                     sensor_get_input_callback(port, RETRO_SENSOR_ACCELEROMETER_Y) * sensitivity;
-                accel.z =
+                const float z =
                     sensor_get_input_callback(port, RETRO_SENSOR_ACCELEROMETER_Z) * sensitivity;
+                accel = {x, -z, -y};
             }
 
             if (gyro_enabled) {
                 // Get gyroscope data (convert to degrees/sec)
-                // LibRetro gives radians/sec, 3DS expects degrees/sec
+                // LibRetro gives radians/sec on the standard axes; 3DS expects
+                // degrees/sec.
                 constexpr float RAD_TO_DEG = 180.0f / 3.14159265f;
-                gyro.x = sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_X) * RAD_TO_DEG *
-                         sensitivity;
-                gyro.y = sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_Y) * RAD_TO_DEG *
-                         sensitivity;
-                gyro.z = sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_Z) * RAD_TO_DEG *
-                         sensitivity;
+                const float x =
+                    sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_X) * sensitivity;
+                const float y =
+                    sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_Y) * sensitivity;
+                const float z =
+                    sensor_get_input_callback(port, RETRO_SENSOR_GYROSCOPE_Z) * sensitivity;
+                // The RG DS/3DS test showed the horizontal gyro axes need the
+                // opposite sign from the plain right-handed libretro rotation.
+                // Keep this empirical mapping until a gyro-only test says
+                // otherwise; the gravity path has its own left/right correction.
+                gyro = {-x * RAD_TO_DEG, -z * RAD_TO_DEG, -y * RAD_TO_DEG};
             }
         }
 

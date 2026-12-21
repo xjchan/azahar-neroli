@@ -31,6 +31,13 @@ namespace Common::Hitches {
 enum class Category : u8 {
     Guest,            ///< Emulated CPU and system services: the rest of the thread's CPU time
     GpuEmulation,     ///< Emulating GPU commands
+    PicaDecode,       ///< Walking a Pica command list and applying non-draw commands
+    DrawSetup,        ///< Deciding and setting up one draw (facts, work rules, state)
+    DrawRules,        ///< Work rules and the draw facts they ask for
+    DrawState,        ///< Per-draw state decisions other than the work rules
+    VertexShading,    ///< Shading vertices on the CPU for a draw that cannot use the GPU path
+    RasterizerSubmit, ///< Handing a draw to the host rasterizer and recording its commands
+    GspHle,           ///< GSP service overhead around GPU command submission
     TextureUpload,    ///< Decoding guest textures and uploading them
     ShaderCompile,    ///< Generating and compiling shaders and pipelines
     Compose,          ///< Composing the screens at VBlank
